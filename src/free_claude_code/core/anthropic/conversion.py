@@ -486,40 +486,24 @@ class AnthropicToOpenAIConverter:
     @staticmethod
     def _convert_user_message(content: list[Any]) -> list[dict[str, Any]]:
         result: list[dict[str, Any]] = []
-        text_parts: list[str] = []
-        vision_parts: list[dict[str, Any]] = []
+        current_parts: list[dict[str, Any]] = []
 
-        def flush_text() -> None:
-            if text_parts:
-                if vision_parts:
-                    content_list: list[dict[str, Any]] = [
-                        {"type": "text", "text": "\n".join(text_parts)}
-                    ]
-                    content_list.extend(vision_parts)
-                    result.append({"role": "user", "content": content_list})
-                    vision_parts.clear()
-                else:
-                    result.append({"role": "user", "content": "\n".join(text_parts)})
-                text_parts.clear()
-
-        def flush_vision() -> None:
-            if vision_parts:
-                if text_parts:
-                    content_list = [
-                        {"type": "text", "text": "\n".join(text_parts)}
-                    ]
-                    content_list.extend(vision_parts)
-                    result.append({"role": "user", "content": content_list})
-                    text_parts.clear()
-                else:
-                    result.append({"role": "user", "content": list(vision_parts)})
-                vision_parts.clear()
+        def flush_parts() -> None:
+            if not current_parts:
+                return
+            has_non_text = any(p.get("type") != "text" for p in current_parts)
+            if has_non_text:
+                result.append({"role": "user", "content": list(current_parts)})
+            else:
+                text = "\n".join(p["text"] for p in current_parts)
+                result.append({"role": "user", "content": text})
+            current_parts.clear()
 
         for block in content:
             block_type = get_block_type(block)
 
             if block_type == "text":
-                text_parts.append(get_block_attr(block, "text", ""))
+                current_parts.append({"type": "text", "text": get_block_attr(block, "text", "")})
             elif block_type == "image":
                 source = get_block_attr(block, "source", {})
                 source_type = get_block_attr(source, "type", "")
@@ -527,7 +511,7 @@ class AnthropicToOpenAIConverter:
                 data = get_block_attr(source, "data", "") or get_block_attr(source, "base64", "")
 
                 if source_type == "base64" and data:
-                    vision_parts.append({
+                    current_parts.append({
                         "type": "image_url",
                         "image_url": {
                             "url": f"data:{media_type};base64,{data}"
@@ -535,18 +519,22 @@ class AnthropicToOpenAIConverter:
                     })
                 elif source_type == "url":
                     url = get_block_attr(source, "url", "")
-                    if url:
-                        vision_parts.append({
-                            "type": "image_url",
-                            "image_url": {"url": url}
-                        })
+                    if not url:
+                        flush_parts()
+                        raise OpenAIConversionError(
+                            "Image block has type 'url' but no URL was provided."
+                        )
+                    current_parts.append({
+                        "type": "image_url",
+                        "image_url": {"url": url}
+                    })
                 else:
-                    flush_text()
+                    flush_parts()
                     raise OpenAIConversionError(
                         "Image block has unsupported source type; expected 'base64' or 'url'."
                     )
             elif block_type == "tool_result":
-                flush_text()
+                flush_parts()
                 tool_content = get_block_attr(block, "content", "")
                 serialized = serialize_tool_result_content(tool_content)
                 result.append(
@@ -557,8 +545,7 @@ class AnthropicToOpenAIConverter:
                     }
                 )
 
-        flush_text()
-        flush_vision()
+        flush_parts()
         return result
 
     @staticmethod

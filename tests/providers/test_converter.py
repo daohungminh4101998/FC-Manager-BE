@@ -765,6 +765,63 @@ def test_convert_user_message_image_unsupported_source_type():
         AnthropicToOpenAIConverter.convert_messages(messages)
 
 
+def test_convert_user_message_image_empty_url_raises():
+    content = [
+        MockBlock(type="image", source={"type": "url", "url": ""})
+    ]
+    messages = [MockMessage("user", content)]
+    with pytest.raises(OpenAIConversionError, match="no URL was provided"):
+        AnthropicToOpenAIConverter.convert_messages(messages)
+
+
+def test_convert_user_message_image_missing_url_raises():
+    content = [
+        MockBlock(type="image", source={"type": "url"})
+    ]
+    messages = [MockMessage("user", content)]
+    with pytest.raises(OpenAIConversionError, match="no URL was provided"):
+        AnthropicToOpenAIConverter.convert_messages(messages)
+
+
+def test_convert_user_message_interleaved_image_text_order():
+    """Interleaved image and text blocks preserve original order."""
+    content = [
+        MockBlock(type="text", text="First"),
+        MockBlock(type="image", source={"type": "base64", "media_type": "image/png", "data": "A"}),
+        MockBlock(type="text", text="Second"),
+        MockBlock(type="image", source={"type": "base64", "media_type": "image/png", "data": "B"}),
+        MockBlock(type="text", text="Third"),
+    ]
+    messages = [MockMessage("user", content)]
+    result = AnthropicToOpenAIConverter.convert_messages(messages)
+    assert len(result) == 1
+    assert isinstance(result[0]["content"], list)
+    parts = result[0]["content"]
+    assert len(parts) == 5
+    assert parts[0] == {"type": "text", "text": "First"}
+    assert parts[1]["type"] == "image_url"
+    assert parts[2] == {"type": "text", "text": "Second"}
+    assert parts[3]["type"] == "image_url"
+    assert parts[4] == {"type": "text", "text": "Third"}
+
+
+def test_convert_user_message_interleaved_with_url_images():
+    """Interleaved text and URL images preserve order."""
+    content = [
+        MockBlock(type="image", source={"type": "url", "url": "https://example.com/1.png"}),
+        MockBlock(type="text", text="Between"),
+        MockBlock(type="image", source={"type": "url", "url": "https://example.com/2.png"}),
+    ]
+    messages = [MockMessage("user", content)]
+    result = AnthropicToOpenAIConverter.convert_messages(messages)
+    assert len(result) == 1
+    parts = result[0]["content"]
+    assert len(parts) == 3
+    assert parts[0]["image_url"]["url"] == "https://example.com/1.png"
+    assert parts[1] == {"type": "text", "text": "Between"}
+    assert parts[2]["image_url"]["url"] == "https://example.com/2.png"
+
+
 def test_convert_assistant_text_after_tool_use_requires_matching_tool_result():
     """Dangling post-tool assistant text cannot be replayed as valid OpenAI chat."""
     content = [
