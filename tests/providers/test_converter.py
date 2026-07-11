@@ -698,12 +698,70 @@ def test_assistant_redacted_thinking_omitted_from_openai_chat():
     assert "reasoning_content" not in result[0]
 
 
-def test_convert_user_message_image_raises():
+def test_convert_user_message_image_base64():
     content = [
-        MockBlock(type="image", source={"type": "url", "url": "https://example.com/x"})
+        MockBlock(type="text", text="Describe this image"),
+        MockBlock(type="image", source={"type": "base64", "media_type": "image/png", "data": "AAAA"})
     ]
     messages = [MockMessage("user", content)]
-    with pytest.raises(OpenAIConversionError):
+    result = AnthropicToOpenAIConverter.convert_messages(messages)
+    assert len(result) == 1
+    assert result[0]["role"] == "user"
+    assert isinstance(result[0]["content"], list)
+    assert result[0]["content"][0] == {"type": "text", "text": "Describe this image"}
+    assert result[0]["content"][1] == {
+        "type": "image_url",
+        "image_url": {"url": "data:image/png;base64,AAAA"}
+    }
+
+
+def test_convert_user_message_image_url():
+    content = [
+        MockBlock(type="image", source={"type": "url", "url": "https://example.com/x.png"})
+    ]
+    messages = [MockMessage("user", content)]
+    result = AnthropicToOpenAIConverter.convert_messages(messages)
+    assert len(result) == 1
+    assert result[0]["role"] == "user"
+    assert result[0]["content"] == [
+        {"type": "image_url", "image_url": {"url": "https://example.com/x.png"}}
+    ]
+
+
+def test_convert_user_message_image_only():
+    content = [
+        MockBlock(type="image", source={"type": "base64", "media_type": "image/jpeg", "data": "BBB"})
+    ]
+    messages = [MockMessage("user", content)]
+    result = AnthropicToOpenAIConverter.convert_messages(messages)
+    assert len(result) == 1
+    assert result[0]["content"] == [
+        {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,BBB"}}
+    ]
+
+
+def test_convert_user_message_multiple_images():
+    content = [
+        MockBlock(type="text", text="Compare these images"),
+        MockBlock(type="image", source={"type": "base64", "media_type": "image/png", "data": "AAA"}),
+        MockBlock(type="image", source={"type": "url", "url": "https://example.com/b.png"})
+    ]
+    messages = [MockMessage("user", content)]
+    result = AnthropicToOpenAIConverter.convert_messages(messages)
+    assert len(result) == 1
+    assert isinstance(result[0]["content"], list)
+    assert len(result[0]["content"]) == 3
+    assert result[0]["content"][0] == {"type": "text", "text": "Compare these images"}
+    assert result[0]["content"][1]["type"] == "image_url"
+    assert result[0]["content"][2]["type"] == "image_url"
+
+
+def test_convert_user_message_image_unsupported_source_type():
+    content = [
+        MockBlock(type="image", source={"type": "unknown_type"})
+    ]
+    messages = [MockMessage("user", content)]
+    with pytest.raises(OpenAIConversionError, match="unsupported source type"):
         AnthropicToOpenAIConverter.convert_messages(messages)
 
 
