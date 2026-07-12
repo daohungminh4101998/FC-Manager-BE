@@ -62,13 +62,25 @@ class OutboundMessenger(Protocol):
     def fire_and_forget(self, task: Awaitable[Any]) -> None: ...
 
 
+@dataclass(frozen=True, slots=True)
+class MessagingStartupNotice:
+    """One clearable customer notice declared by a platform composition."""
+
+    chat_id: str
+    transport_label: str
+
+
 @runtime_checkable
 class VoiceCancellation(Protocol):
-    """Optional voice-note cancellation port used by /clear replies."""
+    """Optional voice-note cancellation boundary used by stop/clear flows."""
 
     async def cancel_pending_voice(
         self, scope: MessageScope, reply_id: str
     ) -> VoiceCancellationResult | None: ...
+
+    async def cancel_all_pending_voices(
+        self,
+    ) -> tuple[VoiceCancellationResult, ...]: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,3 +91,4 @@ class MessagingPlatformComponents:
     runtime: MessagingRuntime
     outbound: OutboundMessenger
     voice_cancellation: VoiceCancellation | None = None
+    startup_notice: MessagingStartupNotice | None = None

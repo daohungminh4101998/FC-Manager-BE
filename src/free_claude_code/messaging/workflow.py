@@ -1,21 +1,27 @@
 """Messaging workflow coordinator for Discord and Telegram prompts."""
 
 import asyncio
+from collections.abc import Coroutine
+from typing import Any
 
 from loguru import logger
 
 from free_claude_code.core.trace import trace_event
 
+from .command_context import ReplyClearResult, StopOutcome
 from .managed_protocols import ManagedClaudeSessionManagerProtocol
 from .models import IncomingMessage, MessageScope
 from .node_runner import MessagingNodeRunner
-from .platforms.ports import OutboundMessenger, VoiceCancellation
+from .platforms.ports import (
+    MessagingStartupNotice,
+    OutboundMessenger,
+    VoiceCancellation,
+)
 from .rendering.profiles import build_rendering_profile
 from .safe_diagnostics import format_exception_for_log
 from .session import SessionStore
 from .transcript import RenderCtx
 from .trees import (
-    BranchRemovalResult,
     CancellationReason,
     CancellationResult,
     CancellationUiOwner,
@@ -27,6 +33,55 @@ from .trees import (
     TreeQueueManager,
 )
 from .turn_intake import MessagingTurnIntake
+from .voice import VoiceCancellationResult
+
+
+async def _finish_owned_operation[T](
+    operation: Coroutine[Any, Any, T],
+    *,
+    name: str,
+) -> T:
+    """Finish owned work, preserving its failures before caller cancellation."""
+    task = asyncio.create_task(operation, name=name)
+    current = asyncio.current_task()
+    cancellation: asyncio.CancelledError | None = None
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError as exc:
+            if current is not None and current.cancelling():
+                cancellation = cancellation or exc
+        except Exception:
+            break
+
+    # Task.result() raises the owned operation's failure. Caller cancellation
+    # is restored only after successful completion.
+    result = task.result()
+    if cancellation is not None:
+        raise cancellation
+    return result
+
+
+def _stop_outcome(
+    voices: tuple[VoiceCancellationResult, ...],
+    cancellation: CancellationResult,
+) -> StopOutcome:
+    """Summarize distinct stopped owners and whether existing status UI covers them."""
+    status_coverage: dict[tuple[MessageScope, str], bool] = {}
+    for voice in voices:
+        key = (voice.scope, voice.voice_message_id)
+        status_coverage[key] = (
+            status_coverage.get(key, False) or voice.status_message_id is not None
+        )
+    for effect in cancellation.effects:
+        status_coverage[(effect.node.scope, effect.node.node_id)] = True
+    return StopOutcome(
+        cancelled_count=len(status_coverage),
+        status_feedback_scopes=frozenset(
+            scope for (scope, _owner_id), covered in status_coverage.items() if covered
+        ),
+        fallback_required=any(not covered for covered in status_coverage.values()),
+    )
 
 
 class MessagingWorkflow:
@@ -54,6 +109,7 @@ class MessagingWorkflow:
         self._rendering_profile = build_rendering_profile(self.platform_name)
         self._state_lock = asyncio.Lock()
         self._admission_epoch = 0
+        self._clear_generation = 0
         self._pending_restored_status_targets: tuple[NodeUiTarget, ...] = ()
 
         self._tree_queue: TreeQueueManager
@@ -159,6 +215,109 @@ class MessagingWorkflow:
                     type(exc).__name__,
                 )
 
+    async def publish_startup_notice(self, notice: MessagingStartupNotice) -> None:
+        """Publish one notice, then transfer its receipt to clear ownership."""
+        async with self._state_lock:
+            clear_generation = self._clear_generation
+
+        try:
+            message_id = await self.outbound.queue_send_message(
+                notice.chat_id,
+                self.format_status(
+                    "🚀",
+                    "Claude Code Proxy is online!",
+                    f"({notice.transport_label})",
+                ),
+                parse_mode=self._parse_mode(),
+                fire_and_forget=False,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Could not publish messaging startup notice: {}",
+                format_exception_for_log(
+                    exc,
+                    log_full_message=self._log_messaging_error_details,
+                ),
+            )
+            return
+
+        if not message_id:
+            return
+
+        publisher_task = asyncio.current_task()
+        await _finish_owned_operation(
+            self._finalize_startup_notice(
+                notice,
+                message_id,
+                clear_generation,
+                publisher_task,
+            ),
+            name="messaging-finalize-startup-notice",
+        )
+
+    async def _finalize_startup_notice(
+        self,
+        notice: MessagingStartupNotice,
+        message_id: str,
+        clear_generation: int,
+        publisher_task: asyncio.Task[Any] | None,
+    ) -> None:
+        """Commit one delivery receipt or compensate it outside the state lock."""
+        async with self._state_lock:
+            must_discard = (
+                publisher_task is not None and publisher_task.cancelling() > 0
+            ) or clear_generation != self._clear_generation
+            if not must_discard:
+                must_discard = not self.record_outgoing_message(
+                    self.platform_name,
+                    notice.chat_id,
+                    message_id,
+                    "startup",
+                )
+
+        if must_discard:
+            await self._discard_startup_notice(notice.chat_id, message_id)
+
+    async def _discard_startup_notice(
+        self,
+        chat_id: str,
+        message_id: str,
+    ) -> None:
+        """Delete an uncommitted notice or retain its ID for a later clear."""
+        try:
+            await self.outbound.queue_delete_messages(
+                chat_id,
+                [message_id],
+                fire_and_forget=False,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Could not discard messaging startup notice: {}",
+                format_exception_for_log(
+                    exc,
+                    log_full_message=self._log_messaging_error_details,
+                ),
+            )
+            async with self._state_lock:
+                tracked = self.record_outgoing_message(
+                    self.platform_name,
+                    chat_id,
+                    message_id,
+                    "startup",
+                )
+            if not tracked:
+                logger.warning(
+                    "Messaging startup notice could neither be deleted nor tracked"
+                )
+            return
+
+        async with self._state_lock:
+            self.forget_clearable_message_ids(
+                self.platform_name,
+                chat_id,
+                {message_id},
+            )
+
     async def close(self) -> None:
         """Finish every owned task and durable write before releasing delivery."""
         await self.stop_all_tasks()
@@ -202,43 +361,128 @@ class MessagingWorkflow:
         parent_node_id: str | None,
         admission_epoch: int,
     ) -> QueueDecision | None:
-        async with self._state_lock:
-            if admission_epoch != self._admission_epoch:
-                return None
-            return await self._admit_locked(
+        return await _finish_owned_operation(
+            self._admit_if_current(
                 incoming,
                 status_message_id,
                 parent_node_id,
-            )
+                admission_epoch,
+            ),
+            name=f"messaging-admit-{incoming.message_id}",
+        )
 
-    async def _admit_locked(
+    async def _admit_if_current(
         self,
         incoming: IncomingMessage,
         status_message_id: str,
         parent_node_id: str | None,
-    ) -> QueueDecision:
-        """Admit while the workflow caller owns the state transaction lock."""
-        decision = await self._tree_queue.admit(
-            incoming,
-            status_message_id,
-            parent_node_id=parent_node_id,
-        )
-        if decision.snapshot is not None:
-            self.session_store.save_tree_snapshot(decision.snapshot)
-        return decision
-
-    async def resolve_node_id(
-        self,
-        scope: MessageScope,
-        reference_id: str,
-    ) -> str | None:
-        return await self._tree_queue.resolve_node_id(scope, reference_id)
+        admission_epoch: int,
+    ) -> QueueDecision | None:
+        """Commit admission and its exact snapshot as one owned transaction."""
+        async with self._state_lock:
+            if admission_epoch != self._admission_epoch:
+                return None
+            decision = await self._tree_queue.admit(
+                incoming,
+                status_message_id,
+                parent_node_id=parent_node_id,
+            )
+            if decision.snapshot is not None:
+                self.session_store.save_tree_snapshot(decision.snapshot)
+            return decision
 
     def get_tree_count(self) -> int:
         return self._tree_queue.get_tree_count()
 
-    async def stop_all_tasks(self) -> int:
+    async def stop_reply(
+        self,
+        scope: MessageScope,
+        reply_id: str,
+    ) -> StopOutcome:
+        """Stop the exact voice/tree owner of one replied-to message."""
+        return await _finish_owned_operation(
+            self._stop_reply(scope, reply_id),
+            name=f"messaging-stop-reply-{reply_id}",
+        )
+
+    async def _stop_reply(
+        self,
+        scope: MessageScope,
+        reply_id: str,
+    ) -> StopOutcome:
+        voice_result = await self._cancel_pending_voice(scope, reply_id)
+        if voice_result is not None:
+            self.render_voice_stopped(voice_result)
+
+        async with self._state_lock:
+            node_id = await self._tree_queue.resolve_node_id(scope, reply_id)
+            if node_id is None:
+                voices = (voice_result,) if voice_result is not None else ()
+                return _stop_outcome(voices, CancellationResult())
+            result = await self._tree_queue.cancel_node(
+                scope,
+                node_id,
+                reason=CancellationReason.STOP,
+            )
+            self._apply_cancellation_result(result)
+
+        voices = (voice_result,) if voice_result is not None else ()
+        return _stop_outcome(voices, result)
+
+    async def clear_reply(
+        self,
+        scope: MessageScope,
+        reply_id: str,
+    ) -> ReplyClearResult | None:
+        """Clear the exact voice/tree owner of one replied-to message."""
+        return await _finish_owned_operation(
+            self._clear_reply(scope, reply_id),
+            name=f"messaging-clear-reply-{reply_id}",
+        )
+
+    async def _clear_reply(
+        self,
+        scope: MessageScope,
+        reply_id: str,
+    ) -> ReplyClearResult | None:
+        voice_result = await self._cancel_pending_voice(scope, reply_id)
+        if voice_result is not None:
+            self.render_voice_stopped(voice_result)
+
+        async with self._state_lock:
+            node_id = await self._tree_queue.resolve_node_id(scope, reply_id)
+            if node_id is None:
+                if voice_result is None:
+                    return None
+                return ReplyClearResult(
+                    clearable_message_ids=voice_result.clearable_message_ids,
+                    tree_cleared=False,
+                )
+
+            branch = await self._tree_queue.remove_branch(scope, node_id)
+            self._apply_cancellation_result(branch.cancellation)
+            if branch.removed_tree_identity is not None:
+                self.session_store.remove_tree_snapshot(branch.removed_tree_identity)
+
+        clearable_message_ids = set(branch.clearable_message_ids)
+        if voice_result is not None:
+            clearable_message_ids.update(voice_result.clearable_message_ids)
+        return ReplyClearResult(
+            clearable_message_ids=frozenset(clearable_message_ids),
+            tree_cleared=True,
+        )
+
+    async def stop_all_tasks(self) -> StopOutcome:
         """Stop every pending and active messaging task."""
+        return await _finish_owned_operation(
+            self._stop_all_tasks(),
+            name="messaging-stop-all",
+        )
+
+    async def _stop_all_tasks(self) -> StopOutcome:
+        voice_results = await self._cancel_all_pending_voices()
+        for voice in voice_results:
+            self.render_voice_stopped(voice)
         async with self._state_lock:
             self._admission_epoch += 1
             logger.info("Cancelling tree queue tasks...")
@@ -247,57 +491,54 @@ class MessagingWorkflow:
             self._apply_cancellation_result(result)
             logger.info("Stopping all CLI sessions...")
             await self.cli_manager.stop_all()
-            return len(result.effects)
-
-    async def stop_task(self, scope: MessageScope, node_id: str) -> int:
-        """Stop one queued or active task."""
-        async with self._state_lock:
-            result = await self._tree_queue.cancel_node(
-                scope,
-                node_id,
-                reason=CancellationReason.STOP,
-            )
-            self._apply_cancellation_result(result)
-            return len(result.effects)
-
-    async def clear_branch(
-        self,
-        scope: MessageScope,
-        node_id: str,
-    ) -> BranchRemovalResult:
-        """Cancel, detach, and persist a branch before platform deletion."""
-        async with self._state_lock:
-            result = await self._tree_queue.remove_branch(scope, node_id)
-            self._apply_cancellation_result(result.cancellation)
-            if result.removed_tree_identity is not None:
-                self.session_store.remove_tree_snapshot(result.removed_tree_identity)
-            return result
+            return _stop_outcome(voice_results, result)
 
     async def clear_all_state(self, platform: str, chat_id: str) -> frozenset[str]:
         """Clear FCC state atomically with respect to later turn admission."""
+        return await _finish_owned_operation(
+            self._clear_all_state(platform, chat_id),
+            name="messaging-clear-all",
+        )
+
+    async def _clear_all_state(
+        self,
+        platform: str,
+        chat_id: str,
+    ) -> frozenset[str]:
+        """Globally reset FCC state; return deletion IDs for the invoking chat."""
+        voice_results = await self._cancel_all_pending_voices()
+        for voice in voice_results:
+            self.render_voice_stopped(voice)
         async with self._state_lock:
-            message_ids: set[str] = set()
+            clearable_message_ids: set[str] = set()
+            clear_scope = MessageScope(platform=platform, chat_id=chat_id)
+            for voice in voice_results:
+                if voice.scope == clear_scope:
+                    clearable_message_ids.update(voice.clearable_message_ids)
             try:
-                message_ids.update(
+                clearable_message_ids.update(
                     str(message_id)
-                    for message_id in self.session_store.get_message_ids_for_chat(
-                        platform,
-                        chat_id,
+                    for message_id in self.session_store.get_clearable_message_ids_for_chat(
+                        platform, chat_id
                     )
                     if message_id is not None
                 )
             except Exception as exc:
                 logger.debug(
-                    "Failed to read message log for /clear: {}", type(exc).__name__
+                    "Failed to read clearable-message log for /clear: {}",
+                    type(exc).__name__,
                 )
 
-            message_ids.update(
-                await self._tree_queue.get_message_ids_for_chat(platform, chat_id)
+            clearable_message_ids.update(
+                await self._tree_queue.get_clearable_message_ids_for_chat(
+                    platform, chat_id
+                )
             )
             # All fallible/cancellable reads precede the commit boundary. Once
             # the epoch advances, the following synchronous wipe and the
             # manager's cancellation-safe detach complete as one-way work.
             self._admission_epoch += 1
+            self._clear_generation += 1
             try:
                 self.session_store.clear_all()
             except Exception as exc:
@@ -313,7 +554,7 @@ class MessagingWorkflow:
                 failures.append(exc)
             # A runner may terminalize during task draining after the early
             # store clear. The detached manager now rejects later writes; clear
-            # this final pre-detach snapshot without erasing newer message logs.
+            # this final pre-detach snapshot without erasing newer clearable IDs.
             try:
                 self.session_store.clear_conversation_snapshot()
             except Exception as exc:
@@ -334,16 +575,49 @@ class MessagingWorkflow:
                 raise failures[0]
             if failures:
                 raise ExceptionGroup("Global clear failed", failures)
-            return frozenset(message_ids)
+            return frozenset(clearable_message_ids)
 
-    def forget_message_ids(
+    async def _cancel_all_pending_voices(
+        self,
+    ) -> tuple[VoiceCancellationResult, ...]:
+        cancellation = self.voice_cancellation
+        if cancellation is None:
+            return ()
+        return await cancellation.cancel_all_pending_voices()
+
+    async def _cancel_pending_voice(
+        self,
+        scope: MessageScope,
+        reply_id: str,
+    ) -> VoiceCancellationResult | None:
+        cancellation = self.voice_cancellation
+        if cancellation is None:
+            return None
+        return await cancellation.cancel_pending_voice(scope, reply_id)
+
+    def render_voice_stopped(self, result: VoiceCancellationResult) -> None:
+        """Publish terminal UI for a voice cancelled before tree ownership."""
+        if result.status_message_id is None:
+            return
+        self.outbound.fire_and_forget(
+            self.outbound.queue_edit_message(
+                result.scope.chat_id,
+                result.status_message_id,
+                self.format_status("⏹", "Stopped."),
+                parse_mode=self._parse_mode(),
+            )
+        )
+
+    def forget_clearable_message_ids(
         self,
         platform: str,
         chat_id: str,
         message_ids: set[str],
     ) -> None:
         try:
-            self.session_store.forget_message_ids(platform, chat_id, message_ids)
+            self.session_store.forget_clearable_message_ids(
+                platform, chat_id, message_ids
+            )
         except Exception as exc:
             logger.warning(
                 "Failed to update session store after branch clear: {}",
@@ -356,17 +630,16 @@ class MessagingWorkflow:
         chat_id: str,
         msg_id: str | None,
         kind: str,
-    ) -> None:
-        """Record an outgoing message ID for /clear, best effort."""
+    ) -> bool:
+        """Record an outgoing message ID for /clear and report ownership."""
         if not msg_id:
-            return
+            return False
         try:
-            self.session_store.record_message_id(
+            self.session_store.record_outbound_message_id(
                 platform,
                 chat_id,
                 str(msg_id),
-                direction="out",
-                kind=kind,
+                kind,
             )
         except Exception as exc:
             logger.debug(
@@ -376,6 +649,8 @@ class MessagingWorkflow:
                     log_full_message=self._log_messaging_error_details,
                 ),
             )
+            return False
+        return True
 
     def _apply_cancellation_result(self, result: CancellationResult) -> None:
         """Apply detached UI and persistence effects from one transition."""

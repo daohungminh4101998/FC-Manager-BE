@@ -89,6 +89,12 @@ class TelegramRuntime:
         """Cancel a pending voice transcription."""
         return await self._voice_flow.cancel_pending_voice(scope, reply_id)
 
+    async def cancel_all_pending_voices(
+        self,
+    ) -> tuple[VoiceCancellationResult, ...]:
+        """Cancel every pending voice transcription and handoff."""
+        return await self._voice_flow.cancel_all_pending_voices()
+
     async def start(self) -> None:
         """Initialize and connect to Telegram."""
         if not self.bot_token:
@@ -143,23 +149,6 @@ class TelegramRuntime:
                 step="polling",
             )
         self._connected = True
-
-        try:
-            target = self.allowed_user_id
-            if target:
-                startup_text = (
-                    f"🚀 *{escape_md_v2('Claude Code Proxy is online!')}* "
-                    f"{escape_md_v2('(Bot API)')}"
-                )
-                await self.outbound.send_message(target, startup_text)
-        except Exception as e:
-            if self._log_api_error_tracebacks:
-                logger.warning("Could not send startup message: {}", e)
-            else:
-                logger.warning(
-                    "Could not send startup message: exc_type={}",
-                    type(e).__name__,
-                )
 
         logger.info("Telegram platform started (Bot API)")
 

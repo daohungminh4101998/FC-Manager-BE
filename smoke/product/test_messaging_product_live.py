@@ -3,6 +3,8 @@ import json
 
 import pytest
 
+from free_claude_code.messaging.models import MessageScope
+from free_claude_code.messaging.platforms.ports import MessagingStartupNotice
 from free_claude_code.messaging.trees import MessageState, TreeIdentity
 from smoke.lib.e2e import FakeCLISession, FakePlatformDriver, default_cli_events
 
@@ -67,6 +69,7 @@ async def test_messaging_commands_stop_clear_stats_e2e(
 ) -> None:
     driver = FakePlatformDriver(platform_name, tmp_path)
     root = await driver.send("start work", message_id="root_1")
+    root_status_id = driver.platform.sent[-1]["message_id"]
 
     await driver.send("/stats", message_id="stats_1")
     await driver.send("/stop", message_id="stop_1", reply_to=root.message_id)
@@ -74,10 +77,125 @@ async def test_messaging_commands_stop_clear_stats_e2e(
     await driver.send("/clear", message_id="clear_all")
 
     sent_text = "\n".join(sent["text"] for sent in driver.platform.sent)
+    deleted = {entry["message_id"] for entry in driver.platform.deletes}
     assert "Stats" in sent_text
-    assert "Stopped" in sent_text
-    assert driver.platform.deletes
+    assert "Nothing to stop for that message" in sent_text
+    assert {root_status_id, "clear_1", "clear_all"} <= deleted
+    assert root.message_id not in deleted
     assert driver.session_store.load_conversation_snapshot().trees == {}
+
+
+@pytest.mark.asyncio
+async def test_messaging_startup_notice_is_clearable_e2e(tmp_path) -> None:
+    first_driver = FakePlatformDriver("telegram", tmp_path)
+    scope = MessageScope(platform="telegram", chat_id="chat_1")
+
+    await first_driver.workflow.publish_startup_notice(
+        MessagingStartupNotice(
+            chat_id=scope.chat_id,
+            transport_label="Bot API",
+        )
+    )
+    first_startup_id = first_driver.platform.sent[-1]["message_id"]
+    first_driver.session_store.flush_pending_save()
+
+    driver = FakePlatformDriver("telegram", tmp_path)
+    await driver.platform.send_message("untracked", "advance fake message ID")
+    await driver.workflow.publish_startup_notice(
+        MessagingStartupNotice(
+            chat_id=scope.chat_id,
+            transport_label="Bot API",
+        )
+    )
+    second_startup = driver.platform.sent[-1]
+    second_startup_id = second_startup["message_id"]
+    assert second_startup["text"] == (
+        "🚀 *Claude Code Proxy is online\\!* \\(Bot API\\)"
+    )
+    assert second_startup["parse_mode"] == "MarkdownV2"
+    assert driver.session_store.get_clearable_message_ids_for_chat(
+        scope.platform, scope.chat_id
+    ) == [first_startup_id, second_startup_id]
+
+    await driver.send("/clear", message_id="clear_startup")
+
+    deleted = {entry["message_id"] for entry in driver.platform.deletes}
+    assert {first_startup_id, second_startup_id, "clear_startup"} <= deleted
+    assert (
+        driver.session_store.get_clearable_message_ids_for_chat(
+            scope.platform, scope.chat_id
+        )
+        == []
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("platform_name", ["discord", "telegram"])
+async def test_messaging_active_stop_uses_status_only_e2e(
+    platform_name: str,
+    tmp_path,
+    monkeypatch,
+) -> None:
+    driver = FakePlatformDriver(platform_name, tmp_path)
+    started = asyncio.Event()
+
+    class GatedActiveSession(FakeCLISession):
+        async def start_task(
+            self,
+            prompt: str,
+            session_id: str | None = None,
+            fork_session: bool = False,
+        ):
+            self.calls.append(
+                {
+                    "prompt": prompt,
+                    "session_id": session_id,
+                    "fork_session": fork_session,
+                }
+            )
+            self.is_busy = True
+            try:
+                yield {
+                    "type": "assistant",
+                    "message": {
+                        "content": [{"type": "text", "text": "partial answer"}]
+                    },
+                }
+                started.set()
+                await asyncio.Event().wait()
+            finally:
+                self.is_busy = False
+
+    async def controlled_session(session_id: str | None = None):
+        session = GatedActiveSession([])
+        driver.cli_manager.sessions.append(session)
+        return session, session_id or "pending_0", session_id is None
+
+    monkeypatch.setattr(
+        driver.cli_manager,
+        "get_or_create_session",
+        controlled_session,
+    )
+    root = await driver.emit("active work", message_id="root_active")
+    await started.wait()
+    status_id = driver.platform.sent[-1]["message_id"]
+    sent_before_stop = len(driver.platform.sent)
+
+    await driver.emit(
+        "/stop",
+        message_id="stop_active",
+        reply_to=root.message_id,
+    )
+    await driver.wait_for_idle()
+
+    assert len(driver.platform.sent) == sent_before_stop
+    stopped_edits = [
+        edit
+        for edit in driver.platform.edits
+        if edit["message_id"] == status_id and "Stopped" in edit["text"]
+    ]
+    assert stopped_edits
+    assert "partial answer" in stopped_edits[-1]["text"]
 
 
 @pytest.mark.asyncio
@@ -156,16 +274,19 @@ async def test_messaging_queued_scoped_cancel_e2e(
         message_id="cancelled",
         reply_to=root.message_id,
     )
+    cancelled_status_id = driver.platform.sent[-1]["message_id"]
     survivor = await driver.emit(
         "run me",
         message_id="survivor",
         reply_to=root.message_id,
     )
+    sent_before_stop = len(driver.platform.sent)
     await driver.emit(
         "/stop",
         message_id="stop-cancelled",
         reply_to=cancelled.message_id,
     )
+    assert len(driver.platform.sent) == sent_before_stop
 
     release_root.set()
     await driver.wait_for_idle()
@@ -195,6 +316,10 @@ async def test_messaging_queued_scoped_cancel_e2e(
     assert "position 1" in rendered
     assert "position 2" in rendered
     assert "Stopped" in rendered
+    assert any(
+        edit["message_id"] == cancelled_status_id and "Stopped" in edit["text"]
+        for edit in driver.platform.edits
+    )
     driver.session_store.flush_pending_save()
     persisted = driver.session_store.load_conversation_snapshot()
     root_identity = TreeIdentity(scope=root.scope, root_id=root.message_id)
@@ -271,7 +396,18 @@ async def test_voice_platform_fake_e2e(platform_name: str, tmp_path) -> None:
 
     await driver.send("/clear", message_id="clear_voice", reply_to="voice_msg_1")
 
+    driver.platform.seed_pending_voice("chat_1", "voice_msg_2", "voice_status_2")
+    sent_before_stop = len(driver.platform.sent)
+    await driver.send("/stop", message_id="stop_voice")
+
     deleted = {entry["message_id"] for entry in driver.platform.deletes}
-    assert {"voice_msg_1", "voice_status_1", "clear_voice"} <= deleted
+    assert {"voice_status_1", "clear_voice"} <= deleted
+    assert "voice_msg_1" not in deleted
+    assert driver.platform.pending_voice_count == 0
     sent_text = "\n".join(sent["text"] for sent in driver.platform.sent)
     assert "Voice note cancelled" in sent_text
+    assert len(driver.platform.sent) == sent_before_stop
+    assert any(
+        edit["message_id"] == "voice_status_2" and "Stopped" in edit["text"]
+        for edit in driver.platform.edits
+    )

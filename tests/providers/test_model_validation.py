@@ -4,25 +4,28 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
-import httpx
 import pytest
 
 from free_claude_code.application.errors import ApplicationUnavailableError
 from free_claude_code.application.model_metadata import ProviderModelInfo
 from free_claude_code.config.nim import NimSettings
+from free_claude_code.config.provider_catalog import (
+    DEEPSEEK_DEFAULT_BASE,
+    NVIDIA_NIM_DEFAULT_BASE,
+    OPENROUTER_DEFAULT_BASE,
+    WAFER_DEFAULT_BASE,
+)
 from free_claude_code.config.settings import Settings
 from free_claude_code.providers.base import BaseProvider, ProviderConfig
 from free_claude_code.providers.deepseek import DeepSeekProvider
-from free_claude_code.providers.llamacpp import LlamaCppProvider
 from free_claude_code.providers.model_listing import ModelListResponseError
 from free_claude_code.providers.nvidia_nim import NvidiaNimProvider
-from free_claude_code.providers.ollama import OllamaProvider
 from free_claude_code.providers.open_router import OpenRouterProvider
+from free_claude_code.providers.openai_chat import OpenAIChatProvider
 from free_claude_code.providers.runtime import ProviderRuntime
 from free_claude_code.providers.runtime.model_cache import ProviderModelCache
-from free_claude_code.providers.wafer import WaferProvider
 from free_claude_code.runtime.provider_manager import ProviderRuntimeManager
-from tests.providers.support import passthrough_rate_limiter
+from tests.providers.support import passthrough_rate_limiter, profiled_provider
 
 
 def _settings(
@@ -64,20 +67,10 @@ def _manager(
     )
 
 
-def _response(status_code: int, payload: object) -> httpx.Response:
-    return httpx.Response(
-        status_code,
-        json=payload,
-        request=httpx.Request("GET", "https://example.test/models"),
-    )
-
-
 @pytest.mark.asyncio
 async def test_nim_lists_openai_compatible_model_ids() -> None:
-    config = ProviderConfig(api_key="test-key")
-    with patch(
-        "free_claude_code.providers.transports.openai_chat.transport.AsyncOpenAI"
-    ):
+    config = ProviderConfig(api_key="test-key", base_url=NVIDIA_NIM_DEFAULT_BASE)
+    with patch("free_claude_code.providers.openai_chat.provider.AsyncOpenAI"):
         provider = NvidiaNimProvider(
             config, nim_settings=NimSettings(), rate_limiter=passthrough_rate_limiter()
         )
@@ -92,26 +85,40 @@ async def test_nim_lists_openai_compatible_model_ids() -> None:
 
 
 @pytest.mark.asyncio
-async def test_native_anthropic_messages_provider_lists_model_ids() -> None:
-    provider = LlamaCppProvider(
-        ProviderConfig(api_key="llamacpp", base_url="http://localhost:8080/v1"),
-        rate_limiter=passthrough_rate_limiter(),
-    )
+@pytest.mark.parametrize(
+    "provider",
+    [
+        profiled_provider(
+            "llamacpp",
+            ProviderConfig(api_key="llamacpp", base_url="http://localhost:8080/v1"),
+            rate_limiter=passthrough_rate_limiter(),
+        ),
+        profiled_provider(
+            "ollama",
+            ProviderConfig(api_key="ollama", base_url="http://localhost:11434"),
+            rate_limiter=passthrough_rate_limiter(),
+        ),
+    ],
+)
+async def test_local_openai_chat_providers_list_model_ids(
+    provider: OpenAIChatProvider,
+) -> None:
     with patch.object(
-        provider._client,
-        "get",
+        provider._client.models,
+        "list",
         new_callable=AsyncMock,
-        return_value=_response(200, {"data": [{"id": "local/model"}]}),
-    ) as mock_get:
+        return_value=SimpleNamespace(data=[SimpleNamespace(id="local/model")]),
+    ) as mock_list:
         assert await provider.list_model_ids() == frozenset({"local/model"})
 
-    mock_get.assert_awaited_once_with("/models", headers={})
+    mock_list.assert_awaited_once_with()
 
 
 @pytest.mark.asyncio
 async def test_deepseek_lists_models_from_root_endpoint() -> None:
     provider = DeepSeekProvider(
-        ProviderConfig(api_key="deepseek-key"), rate_limiter=passthrough_rate_limiter()
+        ProviderConfig(api_key="deepseek-key", base_url=DEEPSEEK_DEFAULT_BASE),
+        rate_limiter=passthrough_rate_limiter(),
     )
     with patch.object(
         provider._client.models,
@@ -126,8 +133,10 @@ async def test_deepseek_lists_models_from_root_endpoint() -> None:
 
 @pytest.mark.asyncio
 async def test_wafer_lists_models_from_default_models_endpoint() -> None:
-    provider = WaferProvider(
-        ProviderConfig(api_key="wafer-key"), rate_limiter=passthrough_rate_limiter()
+    provider = profiled_provider(
+        "wafer",
+        ProviderConfig(api_key="wafer-key", base_url=WAFER_DEFAULT_BASE),
+        rate_limiter=passthrough_rate_limiter(),
     )
     with patch.object(
         provider._client.models,
@@ -143,7 +152,7 @@ async def test_wafer_lists_models_from_default_models_endpoint() -> None:
 @pytest.mark.asyncio
 async def test_openrouter_lists_only_tool_capable_models() -> None:
     provider = OpenRouterProvider(
-        ProviderConfig(api_key="open-router-key"),
+        ProviderConfig(api_key="open-router-key", base_url=OPENROUTER_DEFAULT_BASE),
         rate_limiter=passthrough_rate_limiter(),
     )
     with patch.object(
@@ -178,7 +187,7 @@ async def test_openrouter_lists_only_tool_capable_models() -> None:
 @pytest.mark.asyncio
 async def test_openrouter_lists_tool_metadata_with_thinking_support() -> None:
     provider = OpenRouterProvider(
-        ProviderConfig(api_key="open-router-key"),
+        ProviderConfig(api_key="open-router-key", base_url=OPENROUTER_DEFAULT_BASE),
         rate_limiter=passthrough_rate_limiter(),
     )
     with patch.object(
@@ -219,7 +228,7 @@ async def test_openrouter_lists_tool_metadata_with_thinking_support() -> None:
 @pytest.mark.asyncio
 async def test_openrouter_lists_empty_set_when_no_tool_capable_models() -> None:
     provider = OpenRouterProvider(
-        ProviderConfig(api_key="open-router-key"),
+        ProviderConfig(api_key="open-router-key", base_url=OPENROUTER_DEFAULT_BASE),
         rate_limiter=passthrough_rate_limiter(),
     )
     with patch.object(
@@ -239,7 +248,7 @@ async def test_openrouter_lists_empty_set_when_no_tool_capable_models() -> None:
 @pytest.mark.asyncio
 async def test_openrouter_model_metadata_rejects_malformed_ids() -> None:
     provider = OpenRouterProvider(
-        ProviderConfig(api_key="open-router-key"),
+        ProviderConfig(api_key="open-router-key", base_url=OPENROUTER_DEFAULT_BASE),
         rate_limiter=passthrough_rate_limiter(),
     )
     with (
@@ -257,44 +266,18 @@ async def test_openrouter_model_metadata_rejects_malformed_ids() -> None:
 
 
 @pytest.mark.asyncio
-async def test_ollama_lists_native_tag_model_ids() -> None:
-    provider = OllamaProvider(
-        ProviderConfig(api_key="ollama", base_url="http://localhost:11434"),
-        rate_limiter=passthrough_rate_limiter(),
-    )
-    with patch.object(
-        provider._client,
-        "get",
-        new_callable=AsyncMock,
-        return_value=_response(
-            200,
-            {
-                "models": [
-                    {"name": "llama3.1:latest", "model": "llama3.1:latest"},
-                    {"name": "qwen3"},
-                ]
-            },
-        ),
-    ) as mock_get:
-        assert await provider.list_model_ids() == frozenset(
-            {"llama3.1:latest", "qwen3"}
-        )
-
-    mock_get.assert_awaited_once_with("http://localhost:11434/api/tags")
-
-
-@pytest.mark.asyncio
 async def test_model_listing_rejects_malformed_payload() -> None:
-    provider = LlamaCppProvider(
+    provider = profiled_provider(
+        "llamacpp",
         ProviderConfig(api_key="llamacpp", base_url="http://localhost:8080/v1"),
         rate_limiter=passthrough_rate_limiter(),
     )
     with (
         patch.object(
-            provider._client,
-            "get",
+            provider._client.models,
+            "list",
             new_callable=AsyncMock,
-            return_value=_response(200, {"data": [{}]}),
+            return_value=SimpleNamespace(data=[SimpleNamespace()]),
         ),
         pytest.raises(ModelListResponseError, match="malformed"),
     ):
@@ -302,19 +285,20 @@ async def test_model_listing_rejects_malformed_payload() -> None:
 
 
 @pytest.mark.asyncio
-async def test_model_listing_raises_http_status_errors() -> None:
-    provider = LlamaCppProvider(
+async def test_model_listing_propagates_upstream_errors() -> None:
+    provider = profiled_provider(
+        "llamacpp",
         ProviderConfig(api_key="llamacpp", base_url="http://localhost:8080/v1"),
         rate_limiter=passthrough_rate_limiter(),
     )
     with (
         patch.object(
-            provider._client,
-            "get",
+            provider._client.models,
+            "list",
             new_callable=AsyncMock,
-            return_value=_response(503, {"error": "down"}),
+            side_effect=RuntimeError("upstream unavailable"),
         ),
-        pytest.raises(httpx.HTTPStatusError),
+        pytest.raises(RuntimeError, match="upstream unavailable"),
     ):
         await provider.list_model_ids()
 
@@ -329,7 +313,9 @@ class FakeProvider(BaseProvider):
         started: asyncio.Event | None = None,
         peer_started: asyncio.Event | None = None,
     ):
-        super().__init__(ProviderConfig(api_key="test"))
+        super().__init__(
+            ProviderConfig(api_key="test", base_url="https://test.invalid")
+        )
         self._model_ids = model_ids or frozenset()
         self._model_infos = model_infos
         self._error = error

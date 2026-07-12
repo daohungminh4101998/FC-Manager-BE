@@ -183,7 +183,7 @@ Start LM Studio's local server, load a tool-capable model, and use the model ide
 
 ### llama.cpp
 
-Start `llama-server` with an Anthropic-compatible `/v1/messages` endpoint and enough context for the model. Use the local model ID with the `llamacpp/` prefix. The default URL is `http://localhost:8080/v1`.
+Start `llama-server` with its OpenAI-compatible Chat Completions API and enough context for the model. Use the local model ID with the `llamacpp/` prefix. `LLAMACPP_BASE_URL` defaults to `http://localhost:8080/v1`; FCC accepts either the server root or an explicit `/v1` suffix.
 
 ### Ollama
 
@@ -192,7 +192,7 @@ ollama pull llama3.1
 ollama serve
 ```
 
-Use the tag shown by `ollama list` with the `ollama/` prefix. `OLLAMA_BASE_URL` defaults to `http://localhost:11434`; do not append `/v1`.
+Use the tag shown by `ollama list` with the `ollama/` prefix. `OLLAMA_BASE_URL` defaults to `http://localhost:11434`; FCC accepts either the root URL or an explicit `/v1` suffix.
 
 </details>
 
@@ -310,9 +310,14 @@ Configure integrations from **Admin UI → Messaging**, then click **Validate** 
 </details>
 
 Bot commands: standalone `/stop` cancels all work, standalone `/clear` resets all
-sessions, and `/stats` shows session state. Reply with `/stop` to cancel only
-that request while other queued requests continue. Reply with `/clear` to
-remove that conversation branch.
+sessions and removes tracked FCC messages in that chat—including Telegram's
+online notice and the clear command itself—while preserving user messages and
+voice notes. `/stats` shows session state. Reply with `/stop` to cancel only that
+request while other queued requests continue. Reply with `/clear` to remove that
+conversation branch and its FCC replies without deleting user-authored messages.
+A successful stop updates the affected task status instead of posting a second
+confirmation message. A no-op, or a global stop whose affected statuses are in
+another chat, still replies explicitly.
 
 <details>
 <summary><strong>Voice notes</strong></summary>

@@ -1,19 +1,43 @@
 """Typed dependency surface for messaging slash commands."""
 
+from dataclasses import dataclass
 from typing import Protocol
 
 from .managed_protocols import ManagedClaudeSessionManagerProtocol
 from .models import MessageScope
-from .platforms.ports import OutboundMessenger, VoiceCancellation
+from .platforms.ports import OutboundMessenger
 from .transcript import RenderCtx
-from .trees import BranchRemovalResult
+
+
+@dataclass(frozen=True, slots=True)
+class ReplyClearResult:
+    """Customer-facing result of clearing one replied-to owner."""
+
+    clearable_message_ids: frozenset[str]
+    tree_cleared: bool
+
+
+@dataclass(frozen=True, slots=True)
+class StopOutcome:
+    """Customer-facing stop result after terminal status ownership is assigned."""
+
+    cancelled_count: int
+    status_feedback_scopes: frozenset[MessageScope]
+    fallback_required: bool
+
+    def requires_confirmation(self, scope: MessageScope) -> bool:
+        """Return whether this scope lacks complete terminal status feedback."""
+        return (
+            self.cancelled_count == 0
+            or self.fallback_required
+            or self.status_feedback_scopes != frozenset({scope})
+        )
 
 
 class MessagingCommandContext(Protocol):
     """Operations commands need from the messaging workflow."""
 
     outbound: OutboundMessenger
-    voice_cancellation: VoiceCancellation | None
     cli_manager: ManagedClaudeSessionManagerProtocol
 
     def format_status(self, emoji: str, label: str, suffix: str | None = None) -> str:
@@ -24,45 +48,41 @@ class MessagingCommandContext(Protocol):
         """Return the render context for command output."""
         ...
 
-    async def stop_all_tasks(self) -> int:
+    async def stop_all_tasks(self) -> StopOutcome:
         """Stop every pending or active messaging task."""
         ...
 
-    async def stop_task(self, scope: MessageScope, node_id: str) -> int:
-        """Stop one pending or active node."""
-        ...
-
-    async def resolve_node_id(
+    async def stop_reply(
         self,
         scope: MessageScope,
-        reference_id: str,
-    ) -> str | None:
-        """Resolve a node or status-message reference."""
+        reply_id: str,
+    ) -> StopOutcome:
+        """Stop the exact voice/tree owner of a replied-to message."""
         ...
 
     def get_tree_count(self) -> int:
         """Return the number of conversation trees."""
         ...
 
-    async def clear_branch(
+    async def clear_reply(
         self,
         scope: MessageScope,
-        node_id: str,
-    ) -> BranchRemovalResult:
-        """Atomically cancel, remove, and persist a conversation branch."""
+        reply_id: str,
+    ) -> ReplyClearResult | None:
+        """Clear the exact voice/tree owner of a replied-to message."""
         ...
 
     async def clear_all_state(self, platform: str, chat_id: str) -> frozenset[str]:
-        """Clear all FCC messaging state and return platform message IDs."""
+        """Clear FCC state and return authorized invoking-chat deletion IDs."""
         ...
 
-    def forget_message_ids(
+    def forget_clearable_message_ids(
         self,
         platform: str,
         chat_id: str,
         message_ids: set[str],
     ) -> None:
-        """Forget deleted platform message IDs."""
+        """Forget deleted platform message IDs authorized for clear."""
         ...
 
     def record_outgoing_message(
@@ -71,9 +91,9 @@ class MessagingCommandContext(Protocol):
         chat_id: str,
         msg_id: str | None,
         kind: str,
-    ) -> None:
-        """Persist an outgoing platform message ID."""
+    ) -> bool:
+        """Record an outgoing platform message ID and report clear-log ownership."""
         ...
 
 
-__all__ = ["MessagingCommandContext"]
+__all__ = ["MessagingCommandContext", "ReplyClearResult", "StopOutcome"]

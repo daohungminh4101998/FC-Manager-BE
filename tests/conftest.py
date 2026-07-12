@@ -77,7 +77,7 @@ def lmstudio_provider(provider_config):
 @pytest.fixture
 def llamacpp_provider(provider_config):
     from free_claude_code.providers.base import ProviderConfig
-    from free_claude_code.providers.llamacpp import LlamaCppProvider
+    from free_claude_code.providers.openai_chat import create_openai_chat_provider
 
     llamacpp_config = ProviderConfig(
         api_key="llamacpp",
@@ -85,7 +85,11 @@ def llamacpp_provider(provider_config):
         rate_limit=10,
         rate_window=60,
     )
-    return LlamaCppProvider(llamacpp_config, rate_limiter=passthrough_rate_limiter())
+    return create_openai_chat_provider(
+        "llamacpp",
+        llamacpp_config,
+        passthrough_rate_limiter(),
+    )
 
 
 @pytest.fixture
@@ -127,6 +131,7 @@ def mock_platform():
     platform.queue_edit_message = AsyncMock()
     platform.queue_delete_messages = AsyncMock()
     platform.cancel_pending_voice = AsyncMock(return_value=None)
+    platform.cancel_all_pending_voices = AsyncMock(return_value=())
 
     def _fire_and_forget(task):
         if asyncio.iscoroutine(task):
@@ -147,8 +152,9 @@ def mock_session_store():
     store.get_tree = MagicMock(return_value=None)
     store.register_node = MagicMock()
     store.clear_all = MagicMock()
-    store.record_message_id = MagicMock()
-    store.get_message_ids_for_chat = MagicMock(return_value=[])
+    store.record_outbound_message_id = MagicMock()
+    store.record_clear_command_id = MagicMock()
+    store.get_clearable_message_ids_for_chat = MagicMock(return_value=[])
     return store
 
 

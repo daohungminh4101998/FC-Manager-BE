@@ -7,9 +7,11 @@ import pytest
 import free_claude_code.messaging.session.persistence as persistence_module
 from free_claude_code.config.admin.persistence import PreparedAdminUpdate
 from free_claude_code.config.settings import Settings
+from free_claude_code.messaging.command_context import StopOutcome
 from free_claude_code.messaging.platforms.ports import (
     InboundMessageHandler,
     MessagingPlatformComponents,
+    MessagingStartupNotice,
 )
 from free_claude_code.messaging.session import SessionStore
 from free_claude_code.messaging.workflow import MessagingWorkflow
@@ -152,6 +154,28 @@ def _applied_response(pending_fields: tuple[str, ...] = ()) -> dict[str, object]
         "path": ".env",
         "pending_fields": list(pending_fields),
     }
+
+
+@pytest.mark.asyncio
+async def test_stop_all_maps_messaging_outcome_to_application_count() -> None:
+    manager = ProviderRuntimeManager(_settings("nvidia_nim/model"))
+    runtime = ApplicationRuntime(manager, transcriber=None)
+    workflow = MagicMock()
+    workflow.stop_all_tasks = AsyncMock(
+        return_value=StopOutcome(
+            cancelled_count=3,
+            status_feedback_scopes=frozenset(),
+            fallback_required=False,
+        )
+    )
+    runtime._messaging_workflow = workflow
+
+    result = await runtime.stop_all()
+
+    assert result is not None
+    assert result.cancelled_count == 3
+    workflow.stop_all_tasks.assert_awaited_once()
+    await manager.close()
 
 
 @pytest.mark.asyncio
@@ -507,20 +531,18 @@ async def test_close_retries_real_workflow_persistence_without_losing_latest_sta
 
     with patch.object(persistence_module.threading, "Timer"):
         store = SessionStore(storage_path=str(store_path))
-        store.record_message_id(
+        store.record_outbound_message_id(
             "telegram",
             "chat_1",
             "old",
-            direction="in",
-            kind="prompt",
+            "status",
         )
         store.flush_pending_save()
-        store.record_message_id(
+        store.record_outbound_message_id(
             "telegram",
             "chat_1",
             "latest",
-            direction="in",
-            kind="prompt",
+            "status",
         )
         workflow = MessagingWorkflow(outbound, cli_manager, store)
         runtime._messaging_runtime = messaging
@@ -539,13 +561,13 @@ async def test_close_retries_real_workflow_persistence_without_losing_latest_sta
             assert runtime._cli_manager is cli_manager
             assert runtime.is_closed is False
             assert store.dirty is True
-            assert store.get_message_ids_for_chat("telegram", "chat_1") == [
+            assert store.get_clearable_message_ids_for_chat("telegram", "chat_1") == [
                 "old",
                 "latest",
             ]
-            assert SessionStore(storage_path=str(store_path)).get_message_ids_for_chat(
-                "telegram", "chat_1"
-            ) == ["old"]
+            assert SessionStore(
+                storage_path=str(store_path)
+            ).get_clearable_message_ids_for_chat("telegram", "chat_1") == ["old"]
 
             assert await runtime.close() is True
 
@@ -554,10 +576,12 @@ async def test_close_retries_real_workflow_persistence_without_losing_latest_sta
         assert runtime._cli_manager is None
         assert runtime.is_closed is True
         assert store.dirty is False
-        assert SessionStore(storage_path=str(store_path)).get_message_ids_for_chat(
-            "telegram",
-            "chat_1",
-        ) == ["old", "latest"]
+        assert SessionStore(
+            storage_path=str(store_path)
+        ).get_clearable_message_ids_for_chat("telegram", "chat_1") == [
+            "old",
+            "latest",
+        ]
         assert events == [
             "messaging.quiesce",
             "messaging.quiesce",
@@ -852,3 +876,55 @@ async def test_composition_records_runtime_before_workspace_setup() -> None:
 
     assert events == ["messaging.quiesce", "messaging.close"]
     assert runtime._closed is True
+
+
+@pytest.mark.asyncio
+async def test_composition_publishes_startup_notice_after_runtime_and_repair() -> None:
+    events: list[str] = []
+    manager = ProviderRuntimeManager(_settings("nvidia_nim/model"))
+    runtime = ApplicationRuntime(manager, transcriber=None)
+    messaging = TrackingMessagingRuntime(events)
+    notice = MessagingStartupNotice(
+        chat_id="chat",
+        transport_label="test transport",
+    )
+    components = MessagingPlatformComponents(
+        name="tracking",
+        runtime=messaging,
+        outbound=MagicMock(),
+        startup_notice=notice,
+    )
+    workflow = MagicMock()
+    workflow.handle_message = AsyncMock()
+    workflow.restore.side_effect = lambda: events.append("workflow.restore")
+    workflow.repair_restored_statuses = AsyncMock(
+        side_effect=lambda: events.append("workflow.repair")
+    )
+    workflow.publish_startup_notice = AsyncMock(
+        side_effect=lambda published: events.append("workflow.notice")
+    )
+    workflow.close = AsyncMock()
+    cli_manager = MagicMock()
+
+    with (
+        patch(
+            "free_claude_code.runtime.application.cli_managed.ManagedClaudeSessionManager",
+            return_value=cli_manager,
+        ),
+        patch("free_claude_code.runtime.application.messaging_session.SessionStore"),
+        patch(
+            "free_claude_code.runtime.application.messaging_workflow_module.MessagingWorkflow",
+            return_value=workflow,
+        ),
+    ):
+        await runtime._start_messaging_workflow(components)
+
+    assert events == [
+        "workflow.restore",
+        "messaging.start",
+        "workflow.repair",
+        "workflow.notice",
+    ]
+    workflow.publish_startup_notice.assert_awaited_once_with(notice)
+
+    assert await runtime.close() is True

@@ -37,8 +37,7 @@ flowchart LR
     Handlers --> Executor[application ProviderExecutor]
     Executor --> Lease[Provider Generation Lease]
     Lease --> Providers[ProviderRuntime]
-    Providers --> OpenAIChat[OpenAI Chat Providers]
-    Providers --> NativeAnthropic[Anthropic Messages Providers]
+    Providers --> OpenAIChat[OpenAI Chat Provider Profiles And Specialized Adapters]
 ```
 
 ## Package Boundaries
@@ -66,8 +65,8 @@ The installable wheel packages are declared in [pyproject.toml](pyproject.toml):
 - [src/free_claude_code/messaging/](src/free_claude_code/messaging/) owns optional platform adapters, incoming message
   handling, tree queues, transcript rendering, persistence, commands, and voice
   support.
-- [src/free_claude_code/providers/](src/free_claude_code/providers/) owns provider construction, shared provider base
-  classes, upstream transports, SDK/HTTP failure classification, retry and
+- [src/free_claude_code/providers/](src/free_claude_code/providers/) owns provider construction, the shared OpenAI-chat
+  provider, specialized adapters, SDK/HTTP failure classification, retry and
   recovery policy, rate limiting, model listing, and concrete provider adapters.
 - [src/free_claude_code/runtime/](src/free_claude_code/runtime/) is the process composition root. It owns application
   startup and shutdown, provider generations, Admin runtime operations, and the
@@ -189,11 +188,10 @@ new places to add unrelated behavior:
   thin, keep Claude-only behavior in the Messages handler, and use
   [application/execution.py](src/free_claude_code/application/execution.py) only for shared
   provider resolution, preflight, tracing, token counting, and streaming.
-- [providers/transports/](src/free_claude_code/providers/transports/) owns provider transport
-  families. The OpenAI-chat and native Anthropic transport packages split thin
-  transport bases from per-request stream runners, recovery event construction,
-  request policy, and transport-specific parsing. Shared protocol rules should
-  continue moving toward [src/free_claude_code/core/](src/free_claude_code/core/) when they are not provider-specific.
+- [providers/openai_chat/](src/free_claude_code/providers/openai_chat/) owns the common upstream provider
+  behavior. It separates immutable vendor profiles from per-request stream
+  execution, recovery, request policy, and tool-call assembly. Shared
+  protocol rules belong in [src/free_claude_code/core/](src/free_claude_code/core/).
 - [messaging/workflow.py](src/free_claude_code/messaging/workflow.py) coordinates messaging runtime
   dependencies. Inbound turn intake, queued node execution, slash command
   dependencies, and tree queue internals live in separate modules so new
@@ -462,9 +460,8 @@ otherwise they fall back to `MODEL`.
 
 The router also resolves thinking. Gateway model IDs can force thinking on or
 off; otherwise `ModelRouter` applies tier-specific thinking overrides or the
-global setting. `ResolvedModel` carries the selected provider's immutable
-`ProviderCapabilities`, so product policy reads explicit semantic capabilities
-instead of inferring behavior from a provider ID or transport family.
+global setting. `ResolvedModel` carries only the selected route and thinking
+decision; provider catalog metadata does not cross the application boundary.
 
 `GET /v1/models` advertises:
 
@@ -490,21 +487,20 @@ passes it as `model_catalog_json`. Codex users open the native picker with
 
 Provider metadata is neutral and centralized in
 [config/provider_catalog.py](src/free_claude_code/config/provider_catalog.py). Each
-`ProviderDescriptor` declares provider ID, immutable semantic capabilities,
-credential env var, default base URL, settings attribute names, and proxy support.
-Capabilities describe product behavior such as locality and Anthropic server-tool
-passthrough; they do not select a concrete adapter.
+`ProviderDescriptor` declares provider ID, display name, locality, credential env
+var, default base URL, settings attribute names, and proxy support. It does not
+select a concrete adapter.
 
 [providers/runtime/](src/free_claude_code/providers/runtime/) owns construction details for one
-closable provider generation: factory wiring, provider configuration, lazy
-provider instances, provider-owned rate limiters, and transport cleanup. The
-explicit factory table in
-[providers/runtime/factory.py](src/free_claude_code/providers/runtime/factory.py)
-owns provider-ID-to-constructor selection; concrete provider classes own their
-transport inheritance or composition. Each lazy provider receives a fresh
-`ProviderRateLimiter`; there is no process singleton or second limiter registry.
-The provider cache already guarantees one provider and limiter per provider ID
-within a generation. Provider admission combines a strict proactive window with
+closable provider generation: construction policy, resolved provider
+configuration, lazy provider instances, provider-owned rate limiters, and
+cleanup. [providers/runtime/factory.py](src/free_claude_code/providers/runtime/factory.py)
+constructs ordinary provider IDs from `OPENAI_CHAT_PROFILES` and keeps a sparse
+factory mapping only for adapters with real state or algorithms. The union of
+those two construction owners must exactly equal the neutral provider catalog.
+`ProviderRuntime` directly guarantees one provider and limiter per provider ID
+within a generation; there is no pass-through cache object, process singleton,
+or second limiter registry. Provider admission combines a strict proactive window with
 one reactive backoff deadline. Positive backoffs can only extend that deadline,
 and admission loops until proactive capacity and the final reactive check are
 simultaneously available. The proactive timestamp is recorded only when that
@@ -533,50 +529,44 @@ compatibility layer.
 [providers/base.py](src/free_claude_code/providers/base.py) defines provider-internal construction and lifecycle contracts:
 
 - `ProviderConfig`: shared provider settings such as API key, base URL, rate
-  limits, timeouts, proxy, thinking, and logging flags.
+  limits, timeouts, proxy, thinking, and logging flags. It is a frozen internal
+  value whose base URL has already been resolved from the catalog.
 - `BaseProvider`: the abstract implementation base for cleanup, model listing,
   explicit preflight, and `stream_response()`.
 
-There are two transport families under [providers/transports/](src/free_claude_code/providers/transports/):
+There is one upstream provider family:
+[providers/openai_chat/](src/free_claude_code/providers/openai_chat/) implements the concrete
+`OpenAIChatProvider` used by every OpenAI-compatible `/chat/completions`
+upstream. `OpenAIChatProfile` contains immutable request policy,
+postprocessors, and base-URL normalization for ordinary vendors. Configuration
+differences therefore remain data rather than empty subclasses. The package also
+owns the exactly typed private per-request runner, recovery operations, tool-call
+assembly, and streamed usage handling. No obsolete generic transport namespace
+or untyped provider backchannel remains.
 
-- [providers/transports/openai_chat/](src/free_claude_code/providers/transports/openai_chat/)
-  implements `OpenAIChatTransport` for providers with OpenAI-compatible
-  `/chat/completions` APIs. Its `transport.py` co-locates the transport base with
-  the exactly typed private per-request runner and its recovery operations; no
-  cross-module object reaches through an untyped transport backchannel. The
-  package also owns OpenAI request policy and tool-call assembly.
-- [providers/transports/anthropic_messages/](src/free_claude_code/providers/transports/anthropic_messages/)
-  implements `AnthropicMessagesTransport` for providers with
-  Anthropic-compatible `/messages` APIs. In FCC this transport is intentionally
-  local-only for llama.cpp and Ollama. Its `transport.py` likewise owns the
-  transport and exactly typed private stream/recovery lifecycle together. The
-  package also owns native request policy and HTTP response helpers.
-
-Both transport families explicitly implement preflight by constructing the same
-upstream request body they will later stream. `BaseProvider` makes that operation
+`OpenAIChatProvider` explicitly implements preflight by constructing the same
+upstream request body it will later stream. `BaseProvider` makes that operation
 abstract, so a new provider cannot silently omit the commit-boundary validation.
 LM Studio composes the OpenAI-chat conversion first and its context-budget probe
 second; conversion failure therefore cannot open a stream or run the probe.
 
-Provider request construction mirrors the transport family split. OpenAI-chat
-providers call the OpenAI request policy for Anthropic-to-OpenAI conversion,
+Providers call the OpenAI request policy for Anthropic-to-OpenAI conversion,
 thinking replay selection, `extra_body`, and chat-completion field normalization.
-Native Anthropic providers call the native request policy for raw request
-dumping, default tokens, stream flags, thinking payloads, and `extra_body`
-handling. Concrete provider packages keep only true upstream quirks such as
-Gemini thought signatures, NIM tool-schema aliases and retry downgrades, or
-DeepSeek attachment/tool/thinking compatibility. Cloud providers use OpenAI-chat
-unless they are local native runtimes. DeepSeek intentionally uses its
+Specialized provider packages remain only for true upstream quirks such as
+Gemini thought signatures, NIM tool-schema aliases, retry downgrades, and NVCF
+deployment-failure classification, or DeepSeek attachment/tool/thinking
+compatibility. Ollama, llama.cpp, and LM Studio use their OpenAI-compatible Chat
+Completions endpoints like the remote providers. DeepSeek intentionally uses its
 OpenAI-compatible Chat Completions endpoint because that is the endpoint that
 reports prompt-cache hit/miss counters; the provider maps those counters back
 into Anthropic usage fields for Claude-compatible clients. Cloudflare uses its
 account-scoped Workers AI OpenAI-compatible Chat Completions endpoint for
 `@cf/...` model IDs, while account ID composition, model search, and
 Cloudflare-specific reasoning deltas stay in the Cloudflare provider client.
-OpenRouter, Wafer, Kimi, MiniMax, Fireworks, and Z.ai also use the shared
-OpenAI-chat transport; their provider clients own provider-specific thinking,
-reasoning replay, model-list filtering, and `extra_body` policy. Z.ai is treated
-as the GLM Coding Plan provider and uses Z.ai's Coding Plan OpenAI base.
+OpenRouter remains specialized for model filtering and reasoning-detail stream
+events. Wafer, Kimi, MiniMax, Fireworks, and Z.ai use ordinary declarative
+profiles for their thinking, token, and `extra_body` policy. Z.ai is treated as
+the GLM Coding Plan provider and uses Z.ai's Coding Plan OpenAI base.
 Mistral La Plateforme keeps its native `reasoning_effort` and thinking-chunk
 request/stream mapping inside
 [providers/mistral/reasoning.py](src/free_claude_code/providers/mistral/reasoning.py), including its
@@ -586,24 +576,22 @@ downgrade: if an upstream NIM deployment rejects explicit budget control, FCC
 retries without the budget while preserving thinking enablement.
 
 Shared provider responsibilities include upstream rate limiting, model listing,
-SDK/HTTP failure classification, safe diagnostic construction, transport
+SDK/HTTP failure classification, safe diagnostic construction, HTTP resource
 cleanup, thinking/tool handling, retry or recovery where supported, and
 returning successful Anthropic SSE strings to the service layer. Final failures
 cross that boundary as `ExecutionFailure`, not as provider-authored wire events.
-Every provider and both transport families receive the same concrete
+Every provider receives the same concrete
 `MessagesRequest` owned by the Anthropic protocol package. Known wire fields are
 accessed through that model; `Any` and dynamic attribute lookup are reserved for
 SDK response objects and genuinely open-ended nested extension payloads.
 Provider-specific inputs that do not apply to other upstreams, such as
 Cloudflare's account ID, stay in that provider's factory/client instead of being
 added to shared `ProviderConfig`.
-Gateway providers such as Vercel AI Gateway, Hugging Face, Cohere, and GitHub
-Models stay thin when their documented OpenAI-compatible Chat Completions
-behavior matches shared transport policy. Provider-specific gateway quirks, such
-as Cohere's supported `reasoning_effort` values, GitHub's API headers/catalog
-filtering, Hugging Face's disabled prior reasoning replay, and unsupported
-compatibility fields, stay in that provider package.
-The OpenAI-chat transport owns standard streamed usage handling: it requests
+Gateway providers such as Vercel AI Gateway, Hugging Face, and Cohere are
+profiles because their documented behavior is expressible as request policy.
+GitHub Models remains specialized because it owns API headers, a separate model
+catalog client, and capability filtering. The OpenAI-chat provider owns standard
+streamed usage handling: it requests
 `stream_options.include_usage`, consumes provider `prompt_tokens` and
 `completion_tokens` when present, and falls back to local estimates when
 providers omit or reject optional usage metadata. Provider modules only own true
@@ -618,9 +606,11 @@ usage quirks such as DeepSeek prompt-cache counters.
    catalog. Add admin-only help text or provider-specific fields under
    [config/admin/](src/free_claude_code/config/admin/) only when the generated manifest is
    insufficient.
-4. Implement the provider under [src/free_claude_code/providers/](src/free_claude_code/providers/) using the appropriate
-   shared transport family.
-5. Add a factory in [providers/runtime/factory.py](src/free_claude_code/providers/runtime/factory.py).
+4. Add an `OpenAIChatProfile` under [providers/openai_chat/](src/free_claude_code/providers/openai_chat/) when
+   request policy fully describes the upstream.
+5. Add a specialized provider package and sparse factory entry only when the
+   upstream owns state, model-list behavior, stream events, or retry algorithms
+   that a profile cannot express.
 6. Add deterministic tests under [tests/providers/](tests/providers/) and any
    relevant contract tests.
 7. Add smoke coverage or smoke config in [smoke/](smoke/) when the provider can
@@ -641,9 +631,7 @@ usage quirks such as DeepSeek prompt-cache counters.
 - tool schema and tool-result handling;
 - thinking block handling;
 - stream lifecycle through `src/free_claude_code/core/anthropic/streaming`, including the neutral
-  stream ledger, Anthropic SSE emitter, native event normalization,
-  continuation-body construction, and tool repair;
-- native Anthropic stream policy;
+  stream ledger, Anthropic SSE emitter, continuation-body construction, and tool repair;
 - token counting and Anthropic-owned failure-kind-to-wire mapping.
 
 Shared stream behavior lives under
@@ -662,11 +650,19 @@ copyable request-ID diagnostics. Anthropic and Responses packages independently
 map the canonical kind and status to their wire error types.
 
 [providers/failure_policy.py](src/free_claude_code/providers/failure_policy.py)
-is the only owner of raw OpenAI SDK and `httpx` exception classification,
+owns generic raw OpenAI SDK and `httpx` exception classification,
 transient status/body inference, stable provider wording, and final diagnostic
-construction for those failures. Native Anthropic wire errors are instead
-mapped to canonical failures by the Anthropic protocol package, then consumed
-by provider retry/recovery policy.
+construction for those failures.
+Concrete adapters may supply one narrow semantic override for an upstream quirk
+that the shared SDK cannot express correctly. The concrete adapter owns the
+exact upstream marker, while the shared failure policy owns its canonical
+meaning and wording. The limiter uses that meaning for retry qualification and
+its existing provider-wide reactive backoff while retaining the raw exception,
+so exhausted retries still receive the original HTTP status/body through the
+shared redaction and diagnostic path. For NVCF's function-scoped failure this
+deliberately keeps the simple one-limiter-per-provider policy; a degraded NIM
+function can therefore briefly delay other NIM models during backoff. No
+provider-specific marker enters `core/`, another provider, or an API adapter.
 [providers/stream_recovery.py](src/free_claude_code/providers/stream_recovery.py)
 owns the 0.75-second/65,536-byte holdback, four transparent early retries after
 the first attempt, and five midstream recovery attempts. Provider opening keeps
@@ -674,12 +670,11 @@ its existing five-attempt exponential-backoff budget. `ExecutionFailure.retryabl
 records provider-policy eligibility; it never tells the client to retry after FCC
 has finalized the failure.
 
-Provider transport packages remain upstream adapters: OpenAI-chat providers
-convert chat chunks into ledger operations, and native Anthropic providers parse
-upstream SSE and canonicalize upstream error events. After retry, continuation,
-and tool salvage are exhausted, a transport discards uncommitted output or
-flushes committed output, closes any open content blocks, and raises
-`ExecutionFailure`. It never synthesizes a terminal Anthropic error event.
+The OpenAI-chat provider remains an upstream adapter: it converts OpenAI chat
+chunks into ledger operations. After retry, continuation, and tool salvage are
+exhausted, it discards uncommitted output or flushes committed output, closes
+open content blocks, and raises `ExecutionFailure`. It never synthesizes a
+terminal Anthropic error event.
 
 The public HTTP commit boundary solely decides whether a final failure can use
 non-2xx JSON or must use a terminal protocol event; the protocol packages own
@@ -775,13 +770,10 @@ Messages handler can stream local Anthropic server-tool responses without sendin
 request upstream. [api/web_tools/egress.py](src/free_claude_code/api/web_tools/egress.py) enforces URL
 scheme and private-network restrictions for `web_fetch`.
 
-The Messages handler reads the routed model's
-`ProviderCapabilities.server_tool_passthrough` value. Providers without this
-capability reject unsupported server-tool requests before execution instead of
-performing a lossy conversion. Forced `web_search` or `web_fetch` requests are
-handled locally when `ENABLE_WEB_SERVER_TOOLS` is true; when local handling is
-disabled, only providers declaring passthrough may receive those blocks. This
-keeps product policy independent of provider IDs and transport implementation.
+Anthropic server-tool definitions are never passed to upstream OpenAI Chat
+providers because that conversion would be lossy. Forced `web_search` or
+`web_fetch` requests are handled locally when `ENABLE_WEB_SERVER_TOOLS` is true;
+otherwise the Messages handler rejects them before provider execution.
 
 ## CLI Launchers And Managed Claude
 
@@ -852,10 +844,11 @@ The API sees only the application-owned `TaskController` used to preserve
 
 The platform factory returns a `MessagingPlatformComponents` bundle from
 [messaging/platforms/ports.py](src/free_claude_code/messaging/platforms/ports.py): a
-`MessagingRuntime` with separate `quiesce()` and `close()` phases, an `OutboundMessenger`
-for queued sends/edits/deletes, and an optional `VoiceCancellation` port for
-reply-scoped `/clear` during voice transcription. Workflow code depends on
-these ports, not on Telegram or Discord SDK objects.
+`MessagingRuntime` with separate `quiesce()` and `close()` phases, an
+`OutboundMessenger` for queued sends/edits/deletes, an optional
+`VoiceCancellation` port for scoped and bulk voice cancellation during `/stop`
+and `/clear`, and an optional immutable startup-notice intent. Workflow code
+depends on these ports and values, not on Telegram or Discord SDK objects.
 
 Runtime adapters in
 [messaging/platforms/telegram.py](src/free_claude_code/messaging/platforms/telegram.py) and
@@ -889,12 +882,20 @@ file-size validation, temp-file cleanup, transcription, error replies, and the
 handoff to `IncomingMessage`. Before status delivery it reserves an opaque claim
 in the `PendingVoiceRegistry` owned by [messaging/voice.py](src/free_claude_code/messaging/voice.py).
 That registry atomically owns optional status binding, cancellation by either
-message ID, and the exclusive handoff claim; only a flow that wins the handoff
-transition may invoke the message workflow. Cancellation can therefore win while
-status delivery is still pending, and a stale flow cannot bind or remove a newer
-generation reusing the same ID. Once cancellation wins, late status or
-transcription completion is cleanup-only and cannot hand off work or emit a
-second error reply. Pending voice identities use the same
+message ID, and one child task that retains the exclusive handoff lease through
+the complete workflow callback. An explicit stop or clear atomically removes
+the exact claim and assumes ownership under the registry lock, then cancels and
+joins its published child without holding that lock. Caller cancellation instead
+keeps both aliases published while it cancels and drains the child, then removes
+only that exact generation. Repeated cancellation cannot abandon either join or
+pre-handoff cleanup, and fatal callback failures release the aliases before they
+propagate. A cancellation that wins turns late status, transcription, callback
+completion, or ordinary callback failure into cleanup-only work. Bulk
+cancellation deduplicates the voice/status aliases and excludes the exact
+current handoff child plus claims participating in a nested cancellation, so a
+voice-transcribed `/stop` or `/clear` cannot cancel itself or form a recursive
+join cycle. A stale flow cannot bind or remove a newer generation reusing the
+same ID. Pending voice identities use the same
 `(platform, chat_id)` `MessageScope` as tree references, so raw IDs from different
 transports cannot share cancellation ownership. The flow depends only on the
 consumer-owned `Transcriber` protocol. Bootstrap selects either the
@@ -914,23 +915,50 @@ state-transaction lock, admission epoch, stop/clear side effects, and
 shutdown-visible state. Each inbound turn snapshots the epoch before external
 status I/O and rechecks it while committing admission; global `/stop` and
 `/clear` advance the epoch so an older provisional turn is discarded instead of
-crossing that boundary. The workflow persists the detached snapshot returned by
-the same transition instead of taking a later mutable-node read. Once a stop or
-clear transition commits, its persistence effects are applied before the later
-interruptible global CLI cleanup. At startup it restores and normalizes
+crossing that boundary. Before taking the workflow lock, those global commands
+cancel and join every older voice handoff; they then cancel any tree that won
+admission during the join. Reply-scoped commands first join the matching voice
+claim and then resolve its authoritative tree, so either the voice cancellation
+or the admitted-tree transition wins and the same scoped request is never
+double-counted. Stop operations return one typed outcome after assigning every
+terminal status owner. The outcome records which message scopes own terminal
+status feedback. Existing task statuses are the sole success UI when every
+affected status is in the invoking scope; the command adapter sends a message
+for a no-op, any cross-scope work, or the rare voice cancellation that wins
+before a status ID is bound. Epoch validation, tree admission, processor
+publication, and persistence of the detached snapshot complete as one
+workflow-owned operation; caller cancellation is restored only after that
+transaction finishes. Stop and clear use the same completion-driven boundary,
+so caller cancellation cannot
+leave a committed state transition without its remaining persistence or CLI
+cleanup. At startup it restores and normalizes
 persisted state before ingress begins, then repairs interrupted platform
 statuses after outbound delivery starts. Diagnostic detail policy is captured
 at construction and passed into the processor; messaging does not read global
 settings while executing callbacks or failures.
 
-[messaging/turn_intake.py](src/free_claude_code/messaging/turn_intake.py) owns inbound message
-recording, slash command dispatch, status-echo filtering, initial status
-messages, and rendering detached frozen admission/queue effects. It asks the workflow
-to resolve and admit turns rather than receiving a mutable tree. Reply lookup is
-always scoped by platform and chat; an unknown or cross-chat reference cannot
-attach to another tree and therefore starts an independent root. If duplicate
-delivery or an epoch change rejects admission after a provisional status was
-sent, intake deletes that status and removes it from the message log.
+Clearable lifecycle notices are workflow-owned rather than SDK-runtime side
+effects. After transport readiness and restored-status repair,
+`ApplicationRuntime` hands the platform's semantic startup-notice intent to the
+workflow. The workflow owns platform rendering and snapshots a dedicated clear
+generation before sending outside its state lock. Once delivery returns a
+message ID, a cancellation-safe finalizer briefly reacquires the lock: it records
+the ID only if no global clear or startup cancellation crossed the reservation;
+otherwise it releases the lock and deletes the notice. Failed compensation
+attempts to restore the ID to the current clearable-message log so a later `/clear` can
+retry. No platform I/O runs under the workflow lock. Ordinary notice-send
+failure is privacy-safe and nonfatal, while cancellation before a delivery
+receipt remains immediate and cannot create a phantom message ID.
+
+[messaging/turn_intake.py](src/free_claude_code/messaging/turn_intake.py) owns explicit clear-command
+retention, slash command dispatch, status-echo filtering, initial status messages,
+and rendering detached frozen admission/queue effects. Ordinary user messages are
+never inserted into the clearable-message log. Intake asks the workflow to resolve
+and admit turns rather than receiving a mutable tree. Reply lookup is always scoped
+by platform and chat; an unknown or cross-chat reference cannot attach to another
+tree and therefore starts an independent root. If duplicate delivery or an epoch
+change rejects admission after a provisional status was sent, intake deletes that
+status and removes it from the clearable-message log.
 
 [messaging/node_runner.py](src/free_claude_code/messaging/node_runner.py) owns managed CLI session
 lifecycle for queued nodes: parent-session fork/resume, session registration,
@@ -987,7 +1015,9 @@ task draining. Reply `/stop` cancels exactly one request; its matching finisher
 releases execution ownership and advances the next eligible queued request.
 Global `/stop` drains every queue instead, and reply `/clear` removes the whole
 selected branch before any survivor can advance. Separate trees still progress
-independently.
+independently. Branch transitions return internal `reference_ids` for repository
+unindexing separately from `clearable_message_ids` for platform deletion. User
+prompt IDs remain references only; FCC status IDs are the branch's deletion targets.
 [messaging/trees/repository.py](src/free_claude_code/messaging/trees/repository.py)
 is manager-private and owns only aggregate/reference indexes.
 [messaging/trees/processor.py](src/free_claude_code/messaging/trees/processor.py) owns every
@@ -1035,15 +1065,22 @@ that dirty state for retry. Successful retry writes the current in-memory
 snapshot and is the only operation that marks it clean.
 Global `/clear` performs an early authoritative wipe, detaches and drains every
 tree, then writes an authoritative empty conversation snapshot while preserving
-message IDs recorded after the early wipe. Once clear commits, ordinary failures
-from final persistence, cancellation effects, and CLI cleanup are all attempted
-and preserved rather than producing a false successful clear.
-Per-chat message ID tracking for `/clear` lives in
-[messaging/session/message_log.py](src/free_claude_code/messaging/session/message_log.py). `/clear`
-guarantees FCC state cleanup and tries tracked platform deletes through the
-list-based outbound delete port, but Discord/Telegram can still reject
-individual message deletions for platform reasons such as permissions, age, or
-missing messages.
+clearable IDs recorded after the early wipe. Once clear commits, ordinary failures
+from final persistence, cancellation effects, and CLI cleanup are all attempted and
+preserved rather than producing a false successful clear.
+Per-chat deletion ownership for `/clear` lives in
+[messaging/session/clearable_message_log.py](src/free_claude_code/messaging/session/clearable_message_log.py).
+The bounded log accepts only FCC-authored output and explicit clear commands;
+loading drops legacy user-content entries. Startup notices use the same log as other
+clearable output. An incoming standalone `/clear` defers insertion because the
+command handler owns its ID on success; this prevents the command from evicting an
+older deletion target at the cap. Failed or cancelled clear attempts record the
+command before propagating so it remains discoverable by a later clear.
+
+`/clear` guarantees FCC state cleanup and tries only authorized platform deletes
+through the list-based outbound delete port. User-authored prompts and voice notes
+remain on the platform. Discord/Telegram can still reject individual deletions for
+platform reasons such as permissions, age, or missing messages.
 
 ```mermaid
 sequenceDiagram
@@ -1101,13 +1138,13 @@ Important safety boundaries:
 ## Testing And CI Strategy
 
 Deterministic tests live under [tests/](tests/). They cover API routes, config,
-provider conversion, provider transports, streaming contracts, messaging, CLI
+provider conversion, upstream adapters, streaming contracts, messaging, CLI
 adapters, import boundaries, provider catalog contracts, and other invariants.
 The import-boundary contract derives every static production edge with one AST
 scanner and checks the package matrix, exact exceptions, facade ownership, and
 lazy optional imports. The resulting first-party module graph must remain
-acyclic. The same contract rejects untyped transport collaborators and private
-transport access from helper modules. These tests protect current architectural
+acyclic. The same contract rejects untyped provider collaborators and private
+provider access from helper modules. These tests protect current architectural
 properties rather than preserving deleted modules or an exact internal file
 layout.
 
@@ -1186,8 +1223,8 @@ when maintainers want branch-level assurance.
 1. Put shared Anthropic behavior under [src/free_claude_code/core/anthropic/](src/free_claude_code/core/anthropic/).
 2. Put OpenAI Responses behavior under
    [src/free_claude_code/core/openai_responses/](src/free_claude_code/core/openai_responses/).
-3. Keep provider-specific request quirks inside the provider module or transport
-   subclass.
+3. Keep provider-specific request quirks inside the provider profile or specialized
+   provider subclass.
 4. Add stream contract tests under [tests/contracts/](tests/contracts/) or
    [tests/core/](tests/core/) when event shape or ordering changes.
 5. Add provider tests when the behavior changes upstream request or response
@@ -1201,7 +1238,7 @@ Update this file when a change adds or meaningfully changes:
 - a public route or wire protocol;
 - startup, shutdown, or resource ownership;
 - configuration precedence or managed config behavior;
-- provider runtime, catalog, or transport architecture;
+- provider runtime, catalog, or upstream-adapter architecture;
 - model routing or thinking behavior;
 - CLI adapter behavior;
 - messaging platform behavior;

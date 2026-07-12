@@ -183,9 +183,12 @@ FEATURE_INVENTORY: tuple[FeatureCoverage, ...] = (
     ),
     FeatureCoverage(
         "smart_rate_limiting",
-        "Disconnect and limiter cleanup preserve follow-up requests",
+        "Transient retries and disconnect cleanup preserve follow-up requests",
         "public_surface",
-        ("tests/providers/test_provider_rate_limit.py",),
+        (
+            "tests/providers/test_provider_rate_limit.py",
+            "tests/providers/test_nvidia_nim_degraded_retry.py",
+        ),
         ("test_client_disconnect_mid_stream_does_not_crash_server",),
         ("test_provider_disconnect_e2e",),
         ("rate_limit", "providers"),
@@ -374,25 +377,22 @@ FEATURE_INVENTORY: tuple[FeatureCoverage, ...] = (
     ),
     FeatureCoverage(
         "llamacpp_endpoint",
-        "llama.cpp native messages and local no-key operation work when running",
+        "llama.cpp OpenAI Chat and local no-key operation work when running",
         "public_surface",
-        (
-            "tests/providers/test_llamacpp.py",
-            "tests/providers/test_anthropic_messages.py",
-        ),
+        ("tests/providers/test_llamacpp.py",),
         ("test_llamacpp_models_endpoint_when_available",),
-        ("test_llamacpp_native_messages_e2e",),
+        ("test_llamacpp_openai_chat_e2e",),
         ("llamacpp",),
         ("LLAMACPP_BASE_URL with running llama-server",),
         "skip when local upstream is unavailable",
     ),
     FeatureCoverage(
         "ollama_endpoint",
-        "Ollama native Anthropic messages and local no-key operation work when running",
+        "Ollama OpenAI Chat and local no-key operation work when running",
         "public_surface",
         ("tests/providers/test_ollama.py",),
         ("test_ollama_models_endpoint_when_available",),
-        ("test_ollama_native_messages_e2e",),
+        ("test_ollama_openai_chat_e2e",),
         ("ollama",),
         ("OLLAMA_BASE_URL with running Ollama server",),
         "skip when local upstream is unavailable",
@@ -438,7 +438,7 @@ FEATURE_INVENTORY: tuple[FeatureCoverage, ...] = (
     ),
     FeatureCoverage(
         "messaging_commands",
-        "Messaging /stop, /clear, and /stats operate on product state",
+        "Messaging commands mutate FCC state while preserving user-authored messages",
         "public_surface",
         (
             "tests/messaging/test_handler.py",
@@ -448,6 +448,8 @@ FEATURE_INVENTORY: tuple[FeatureCoverage, ...] = (
         (),
         (
             "test_messaging_commands_stop_clear_stats_e2e",
+            "test_messaging_startup_notice_is_clearable_e2e",
+            "test_messaging_active_stop_uses_status_only_e2e",
             "test_messaging_queued_scoped_cancel_e2e",
         ),
         ("messaging",),
