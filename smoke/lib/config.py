@@ -49,6 +49,7 @@ PROVIDER_SMOKE_DEFAULT_MODELS: dict[str, str] = {
     "mistral": "mistral/devstral-small-latest",
     "mistral_codestral": "mistral_codestral/codestral-latest",
     "deepseek": "deepseek/deepseek-v4-pro",
+    "ollama_cloud": "ollama_cloud/qwen3-coder:480b",
     "lmstudio": "lmstudio/local-model",
     "llamacpp": "llamacpp/local-model",
     "ollama": "ollama/llama3.1",
@@ -169,6 +170,7 @@ class SmokeConfig:
     def provider_models(self) -> list[ProviderModel]:
         candidates = (
             ("MODEL", self.settings.model),
+            ("MODEL_FABLE", self.settings.model_fable),
             ("MODEL_OPUS", self.settings.model_opus),
             ("MODEL_SONNET", self.settings.model_sonnet),
             ("MODEL_HAIKU", self.settings.model_haiku),
@@ -258,6 +260,8 @@ class SmokeConfig:
             return bool(self.settings.codestral_api_key.strip())
         if provider == "deepseek":
             return bool(self.settings.deepseek_api_key.strip())
+        if provider == "ollama_cloud":
+            return bool(self.settings.ollama_api_key.strip())
         if provider == "kimi":
             return bool(self.settings.kimi_api_key.strip())
         if provider == "lmstudio":
@@ -426,7 +430,7 @@ def auth_headers(token: str | None = None) -> dict[str, str]:
         "content-type": "application/json",
     }
     if resolved:
-        headers["x-api-key"] = resolved
+        headers["authorization"] = f"Bearer {resolved}"
     return headers
 
 

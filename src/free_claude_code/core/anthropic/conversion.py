@@ -22,6 +22,24 @@ class ReasoningReplayMode(StrEnum):
     DISABLED = "disabled"
     THINK_TAGS = "think_tags"
     REASONING_CONTENT = "reasoning_content"
+    REASONING = "reasoning"
+
+
+def _reasoning_replay_field(mode: ReasoningReplayMode) -> str | None:
+    if mode in (
+        ReasoningReplayMode.REASONING_CONTENT,
+        ReasoningReplayMode.REASONING,
+    ):
+        return mode.value
+    return None
+
+
+def _set_replayed_reasoning(
+    message: dict[str, Any], reasoning: str, mode: ReasoningReplayMode
+) -> None:
+    field_name = _reasoning_replay_field(mode)
+    if field_name is not None:
+        message[field_name] = reasoning
 
 
 def _openai_reject_native_only_top_level_fields(
@@ -144,6 +162,61 @@ def _assert_no_forbidden_assistant_block(block: Any) -> None:
             "OpenAI chat conversion does not support Anthropic server tool blocks "
             f"({block_type!r} in an assistant message). Remove the unsupported block."
         )
+
+
+def _openai_system_text(
+    content: Any,
+    *,
+    context: str,
+) -> str | None:
+    """Return OpenAI-compatible system text without silently dropping blocks."""
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        raise OpenAIConversionError(
+            f"OpenAI chat conversion requires {context} content to be text."
+        )
+    if not content:
+        return None
+
+    text_parts: list[str] = []
+    for block in content:
+        block_type = get_block_type(block)
+        if block_type != "text":
+            raise OpenAIConversionError(
+                f"OpenAI chat conversion cannot represent {context} content block "
+                f"{block_type!r} without data loss."
+            )
+        text_parts.append(str(get_block_attr(block, "text", "")))
+
+    return "\n\n".join(text_parts)
+
+
+def _openai_user_image_part(block: Any) -> dict[str, Any]:
+    """Convert one Anthropic user image block without performing I/O."""
+    source = get_block_attr(block, "source", {})
+    source_type = get_block_attr(source, "type")
+
+    if source_type == "base64":
+        media_type = get_block_attr(source, "media_type")
+        if not isinstance(media_type, str) or not media_type.strip():
+            raise OpenAIConversionError(
+                "Base64 image source requires a non-empty media_type."
+            )
+        data = get_block_attr(source, "data")
+        if not isinstance(data, str) or not data.strip():
+            raise OpenAIConversionError("Base64 image source requires non-empty data.")
+        url = f"data:{media_type};base64,{data}"
+    elif source_type == "url":
+        url = get_block_attr(source, "url")
+        if not isinstance(url, str) or not url.strip():
+            raise OpenAIConversionError("URL image source requires a non-empty url.")
+    else:
+        raise OpenAIConversionError(
+            f"Unsupported image source type {source_type!r}; expected 'base64' or 'url'."
+        )
+
+    return {"type": "image_url", "image_url": {"url": url}}
 
 
 class _OpenAIChatHistoryLedger:
@@ -319,6 +392,17 @@ class AnthropicToOpenAIConverter:
         reasoning_content: str | None,
         reasoning_replay: ReasoningReplayMode,
     ) -> list[_TranscriptSegment]:
+        if role == "system":
+            system_text = _openai_system_text(
+                content,
+                context="an inline Anthropic system message",
+            )
+            if system_text is None:
+                raise OpenAIConversionError(
+                    "OpenAI chat conversion requires an inline Anthropic system "
+                    "message to contain text."
+                )
+            return [_PlainSegment([{"role": "system", "content": system_text}])]
         if role == "assistant" and isinstance(content, list):
             if (first_i := _index_first_tool_use(content)) is not None:
                 for block in content:
@@ -351,8 +435,10 @@ class AnthropicToOpenAIConverter:
         if isinstance(content, str):
             converted = {"role": role, "content": content}
             if role == "assistant" and reasoning_content is not None:
-                if reasoning_replay == ReasoningReplayMode.REASONING_CONTENT:
-                    converted["reasoning_content"] = reasoning_content
+                if _reasoning_replay_field(reasoning_replay) is not None:
+                    _set_replayed_reasoning(
+                        converted, reasoning_content, reasoning_replay
+                    )
                 elif (
                     reasoning_replay == ReasoningReplayMode.THINK_TAGS
                     and reasoning_content
@@ -395,10 +481,8 @@ class AnthropicToOpenAIConverter:
                 "role": "assistant",
                 "content": "",
             }
-            if reasoning_replay == ReasoningReplayMode.REASONING_CONTENT:
-                replay = reasoning_content
-                if replay is not None:
-                    pre_msg["reasoning_content"] = replay
+            if reasoning_content is not None:
+                _set_replayed_reasoning(pre_msg, reasoning_content, reasoning_replay)
         else:
             pre_msg = AnthropicToOpenAIConverter._convert_assistant_message(
                 pre,
@@ -442,7 +526,7 @@ class AnthropicToOpenAIConverter:
                     thinking_parts.append(thinking)
             elif block_type == "redacted_thinking":
                 # Opaque provider continuation data; do not materialize as model-visible text
-                # or reasoning_content for OpenAI chat upstreams.
+                # or native reasoning fields for OpenAI chat upstreams.
                 continue
             elif block_type == "tool_use":
                 tool_calls.append(_tool_call_from_tool_use(block))
@@ -459,11 +543,13 @@ class AnthropicToOpenAIConverter:
         }
         if tool_calls:
             msg["tool_calls"] = tool_calls
-        if reasoning_replay == ReasoningReplayMode.REASONING_CONTENT:
+        if _reasoning_replay_field(reasoning_replay) is not None:
             if reasoning_content is not None:
-                msg["reasoning_content"] = reasoning_content
+                _set_replayed_reasoning(msg, reasoning_content, reasoning_replay)
             elif thinking_seen:
-                msg["reasoning_content"] = "\n".join(thinking_parts)
+                _set_replayed_reasoning(
+                    msg, "\n".join(thinking_parts), reasoning_replay
+                )
 
         return [msg]
 
@@ -482,55 +568,31 @@ class AnthropicToOpenAIConverter:
     @staticmethod
     def _convert_user_message(content: list[Any]) -> list[dict[str, Any]]:
         result: list[dict[str, Any]] = []
-        current_parts: list[dict[str, Any]] = []
+        content_parts: list[dict[str, Any]] = []
 
-        def flush_parts() -> None:
-            if not current_parts:
+        def flush_content() -> None:
+            if not content_parts:
                 return
-            has_non_text = any(p.get("type") != "text" for p in current_parts)
-            if has_non_text:
-                result.append({"role": "user", "content": list(current_parts)})
+            if all(part["type"] == "text" for part in content_parts):
+                message_content: str | list[dict[str, Any]] = "\n".join(
+                    part["text"] for part in content_parts
+                )
             else:
-                text = "\n".join(p["text"] for p in current_parts)
-                result.append({"role": "user", "content": text})
-            current_parts.clear()
+                message_content = list(content_parts)
+            result.append({"role": "user", "content": message_content})
+            content_parts.clear()
 
         for block in content:
             block_type = get_block_type(block)
 
             if block_type == "text":
-                current_parts.append({"type": "text", "text": get_block_attr(block, "text", "")})
+                content_parts.append(
+                    {"type": "text", "text": get_block_attr(block, "text", "")}
+                )
             elif block_type == "image":
-                source = get_block_attr(block, "source", {})
-                source_type = get_block_attr(source, "type", "")
-                media_type = get_block_attr(source, "media_type", "image/png")
-                data = get_block_attr(source, "data", "") or get_block_attr(source, "base64", "")
-
-                if source_type == "base64" and data:
-                    current_parts.append({
-                        "type": "image_url",
-                        "image_url": {
-                            "url": f"data:{media_type};base64,{data}"
-                        }
-                    })
-                elif source_type == "url":
-                    url = get_block_attr(source, "url", "")
-                    if not url:
-                        flush_parts()
-                        raise OpenAIConversionError(
-                            "Image block has type 'url' but no URL was provided."
-                        )
-                    current_parts.append({
-                        "type": "image_url",
-                        "image_url": {"url": url}
-                    })
-                else:
-                    flush_parts()
-                    raise OpenAIConversionError(
-                        "Image block has unsupported source type; expected 'base64' or 'url'."
-                    )
+                content_parts.append(_openai_user_image_part(block))
             elif block_type == "tool_result":
-                flush_parts()
+                flush_content()
                 tool_content = get_block_attr(block, "content", "")
                 serialized = serialize_tool_result_content(tool_content)
                 result.append(
@@ -541,7 +603,7 @@ class AnthropicToOpenAIConverter:
                     }
                 )
 
-        flush_parts()
+        flush_content()
         return result
 
     @staticmethod
@@ -579,17 +641,17 @@ class AnthropicToOpenAIConverter:
 
     @staticmethod
     def convert_system_prompt(system: Any) -> dict[str, str] | None:
-        if isinstance(system, str):
-            return {"role": "system", "content": system}
+        if system is None:
+            return None
+        system_text = _openai_system_text(
+            system,
+            context="the top-level Anthropic system prompt",
+        )
+        if system_text is None:
+            return None
         if isinstance(system, list):
-            text_parts = [
-                get_block_attr(block, "text", "")
-                for block in system
-                if get_block_type(block) == "text"
-            ]
-            if text_parts:
-                return {"role": "system", "content": "\n\n".join(text_parts).strip()}
-        return None
+            system_text = system_text.strip()
+        return {"role": "system", "content": system_text}
 
 
 def build_base_request_body(

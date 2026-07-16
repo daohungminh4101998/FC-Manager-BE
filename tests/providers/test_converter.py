@@ -59,6 +59,171 @@ def test_convert_system_prompt_none():
     assert AnthropicToOpenAIConverter.convert_system_prompt(None) is None
 
 
+def test_openai_build_preserves_top_level_and_inline_system_message_order() -> None:
+    request = MessagesRequest.model_validate(
+        {
+            "model": "model",
+            "system": "Conversation-wide instructions",
+            "messages": [
+                {"role": "user", "content": "First question"},
+                {"role": "assistant", "content": "First answer"},
+                {"role": "system", "content": "Instructions from this point"},
+                {"role": "user", "content": "Second question"},
+            ],
+        }
+    )
+
+    body = build_base_request_body(request)
+
+    assert body["messages"] == [
+        {"role": "system", "content": "Conversation-wide instructions"},
+        {"role": "user", "content": "First question"},
+        {"role": "assistant", "content": "First answer"},
+        {"role": "system", "content": "Instructions from this point"},
+        {"role": "user", "content": "Second question"},
+    ]
+
+
+def test_openai_build_joins_inline_system_text_blocks_without_repositioning() -> None:
+    request = MessagesRequest.model_validate(
+        {
+            "model": "model",
+            "messages": [
+                {"role": "user", "content": "Before"},
+                {
+                    "role": "system",
+                    "content": [
+                        {"type": "text", "text": "First instruction"},
+                        {"type": "text", "text": "Second instruction"},
+                    ],
+                },
+                {"role": "user", "content": "After"},
+            ],
+        }
+    )
+
+    body = build_base_request_body(request)
+
+    assert body["messages"][1] == {
+        "role": "system",
+        "content": "First instruction\n\nSecond instruction",
+    }
+
+
+def test_inline_system_message_preserves_existing_openai_cache_prefix() -> None:
+    prefix_request = MessagesRequest.model_validate(
+        {
+            "model": "model",
+            "system": "Conversation-wide instructions",
+            "messages": [
+                {"role": "user", "content": "First question"},
+                {"role": "assistant", "content": "First answer"},
+            ],
+        }
+    )
+    continued_request = MessagesRequest.model_validate(
+        {
+            "model": "model",
+            "system": "Conversation-wide instructions",
+            "messages": [
+                {"role": "user", "content": "First question"},
+                {"role": "assistant", "content": "First answer"},
+                {"role": "system", "content": "Instructions from this point"},
+                {"role": "user", "content": "Second question"},
+            ],
+        }
+    )
+
+    prefix = build_base_request_body(prefix_request)["messages"]
+    continued = build_base_request_body(continued_request)["messages"]
+
+    assert continued[: len(prefix)] == prefix
+    assert continued[len(prefix) :] == [
+        {"role": "system", "content": "Instructions from this point"},
+        {"role": "user", "content": "Second question"},
+    ]
+
+
+def test_inline_system_message_follows_completed_tool_result() -> None:
+    request = MessagesRequest.model_validate(
+        {
+            "model": "model",
+            "messages": [
+                {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": "call_1",
+                            "name": "Read",
+                            "input": {},
+                        }
+                    ],
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "call_1",
+                            "content": "done",
+                        }
+                    ],
+                },
+                {"role": "system", "content": "New instructions"},
+            ],
+        }
+    )
+
+    body = build_base_request_body(request)
+
+    assert [message["role"] for message in body["messages"]] == [
+        "assistant",
+        "tool",
+        "system",
+    ]
+
+
+def test_openai_build_rejects_non_text_inline_system_blocks() -> None:
+    request = MessagesRequest.model_validate(
+        {
+            "model": "model",
+            "messages": [
+                {
+                    "role": "system",
+                    "content": [
+                        {
+                            "type": "image",
+                            "source": {
+                                "type": "url",
+                                "url": "https://example.com/a.png",
+                            },
+                        }
+                    ],
+                }
+            ],
+        }
+    )
+
+    with pytest.raises(
+        OpenAIConversionError,
+        match="inline Anthropic system message content block 'image' without data loss",
+    ):
+        build_base_request_body(request)
+
+
+def test_openai_build_rejects_empty_inline_system_content() -> None:
+    request = MessagesRequest.model_validate(
+        {
+            "model": "model",
+            "messages": [{"role": "system", "content": []}],
+        }
+    )
+
+    with pytest.raises(OpenAIConversionError, match="contain text"):
+        build_base_request_body(request)
+
+
 # --- Tool Conversion Tests ---
 
 
@@ -245,6 +410,26 @@ def test_convert_assistant_message_thinking_replays_reasoning_content():
     assert "<think>" not in result[0]["content"]
 
 
+def test_convert_assistant_message_thinking_replays_reasoning():
+    content = [
+        MockBlock(type="thinking", thinking="I need to calculate this."),
+        MockBlock(type="text", text="The answer is 4."),
+    ]
+    messages = [MockMessage("assistant", content)]
+
+    result = AnthropicToOpenAIConverter.convert_messages(
+        messages, reasoning_replay=ReasoningReplayMode.REASONING
+    )
+
+    assert result == [
+        {
+            "role": "assistant",
+            "content": "The answer is 4.",
+            "reasoning": "I need to calculate this.",
+        }
+    ]
+
+
 def test_convert_assistant_top_level_reasoning_content_is_preserved():
     messages = [
         MockMessage(
@@ -314,6 +499,30 @@ def test_convert_assistant_thinking_tool_use_replays_top_level_reasoning():
     assert result[0]["reasoning_content"] == "I should call the tool."
     assert "<think>" not in result[0]["content"]
     assert result[0]["tool_calls"][0]["id"] == "call_reasoning"
+
+
+def test_convert_assistant_tool_use_replays_ollama_reasoning_field():
+    messages = [
+        MockMessage(
+            "assistant",
+            [
+                MockBlock(type="thinking", thinking="Call the tool."),
+                MockBlock(type="tool_use", id="call_1", name="Read", input={}),
+            ],
+        ),
+        MockMessage(
+            "user",
+            [MockBlock(type="tool_result", tool_use_id="call_1", content="done")],
+        ),
+    ]
+
+    result = AnthropicToOpenAIConverter.convert_messages(
+        messages, reasoning_replay=ReasoningReplayMode.REASONING
+    )
+
+    assert result[0]["reasoning"] == "Call the tool."
+    assert "reasoning_content" not in result[0]
+    assert result[0]["tool_calls"][0]["id"] == "call_1"
 
 
 def test_convert_assistant_empty_thinking_replays_empty_reasoning_content():
@@ -698,86 +907,143 @@ def test_assistant_redacted_thinking_omitted_from_openai_chat():
     assert "reasoning_content" not in result[0]
 
 
-def test_convert_user_message_image_base64():
-    content = [
-        MockBlock(type="text", text="Describe this image"),
-        MockBlock(type="image", source={"type": "base64", "media_type": "image/png", "data": "AAAA"})
-    ]
-    messages = [MockMessage("user", content)]
+@pytest.mark.parametrize(
+    "source,expected_url",
+    [
+        (
+            {"type": "base64", "media_type": "image/png", "data": "AAAA"},
+            "data:image/png;base64,AAAA",
+        ),
+        (
+            {"type": "url", "url": "https://example.com/image.png"},
+            "https://example.com/image.png",
+        ),
+    ],
+)
+def test_convert_user_message_image_sources(source, expected_url):
+    messages = [MockMessage("user", [MockBlock(type="image", source=source)])]
+
     result = AnthropicToOpenAIConverter.convert_messages(messages)
-    assert len(result) == 1
-    assert result[0]["role"] == "user"
-    assert isinstance(result[0]["content"], list)
-    assert result[0]["content"][0] == {"type": "text", "text": "Describe this image"}
-    assert result[0]["content"][1] == {
-        "type": "image_url",
-        "image_url": {"url": "data:image/png;base64,AAAA"}
-    }
 
-
-def test_convert_user_message_image_url():
-    content = [
-        MockBlock(type="image", source={"type": "url", "url": "https://example.com/x.png"})
+    assert result == [
+        {
+            "role": "user",
+            "content": [{"type": "image_url", "image_url": {"url": expected_url}}],
+        }
     ]
-    messages = [MockMessage("user", content)]
+
+
+def test_convert_user_message_preserves_interleaved_image_text_order():
+    messages = [
+        MockMessage(
+            "user",
+            [
+                MockBlock(
+                    type="image",
+                    source={
+                        "type": "base64",
+                        "media_type": "image/jpeg",
+                        "data": "FIRST",
+                    },
+                ),
+                MockBlock(type="text", text="Compare the first image with this one."),
+                MockBlock(
+                    type="image",
+                    source={"type": "url", "url": "https://example.com/second.jpg"},
+                ),
+                MockBlock(type="text", text="Describe the differences."),
+            ],
+        )
+    ]
+
     result = AnthropicToOpenAIConverter.convert_messages(messages)
-    assert len(result) == 1
-    assert result[0]["role"] == "user"
-    assert result[0]["content"] == [
-        {"type": "image_url", "image_url": {"url": "https://example.com/x.png"}}
+
+    assert result == [
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "image_url",
+                    "image_url": {"url": "data:image/jpeg;base64,FIRST"},
+                },
+                {
+                    "type": "text",
+                    "text": "Compare the first image with this one.",
+                },
+                {
+                    "type": "image_url",
+                    "image_url": {"url": "https://example.com/second.jpg"},
+                },
+                {"type": "text", "text": "Describe the differences."},
+            ],
+        }
     ]
 
 
-def test_convert_user_message_image_only():
-    content = [
-        MockBlock(type="image", source={"type": "base64", "media_type": "image/jpeg", "data": "BBB"})
+def test_convert_user_image_before_tool_result_preserves_message_order():
+    messages = [
+        MockMessage(
+            "user",
+            [
+                MockBlock(type="text", text="Inspect this."),
+                MockBlock(
+                    type="image",
+                    source={"type": "url", "url": "https://example.com/image.png"},
+                ),
+                MockBlock(type="tool_result", tool_use_id="tool_1", content="done"),
+            ],
+        )
     ]
-    messages = [MockMessage("user", content)]
+
     result = AnthropicToOpenAIConverter.convert_messages(messages)
-    assert len(result) == 1
-    assert result[0]["content"] == [
-        {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,BBB"}}
+
+    assert result == [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Inspect this."},
+                {
+                    "type": "image_url",
+                    "image_url": {"url": "https://example.com/image.png"},
+                },
+            ],
+        },
+        {"role": "tool", "tool_call_id": "tool_1", "content": "done"},
     ]
 
 
-def test_convert_user_message_multiple_images():
-    content = [
-        MockBlock(type="text", text="Compare these images"),
-        MockBlock(type="image", source={"type": "base64", "media_type": "image/png", "data": "AAA"}),
-        MockBlock(type="image", source={"type": "url", "url": "https://example.com/b.png"})
-    ]
-    messages = [MockMessage("user", content)]
-    result = AnthropicToOpenAIConverter.convert_messages(messages)
-    assert len(result) == 1
-    assert isinstance(result[0]["content"], list)
-    assert len(result[0]["content"]) == 3
-    assert result[0]["content"][0] == {"type": "text", "text": "Compare these images"}
-    assert result[0]["content"][1]["type"] == "image_url"
-    assert result[0]["content"][2]["type"] == "image_url"
+@pytest.mark.parametrize(
+    "source,error",
+    [
+        (
+            {"type": "base64", "media_type": "", "data": "AAAA"},
+            "non-empty media_type",
+        ),
+        (
+            {"type": "base64", "media_type": "image/png", "data": ""},
+            "non-empty data",
+        ),
+        ({"type": "url", "url": ""}, "non-empty url"),
+        ({"type": "file", "file_id": "file_1"}, "Unsupported image source type"),
+        ({}, "Unsupported image source type"),
+    ],
+)
+def test_convert_user_message_rejects_unconvertible_image_sources(source, error):
+    messages = [MockMessage("user", [MockBlock(type="image", source=source)])]
 
-
-def test_convert_user_message_image_unsupported_source_type():
-    content = [
-        MockBlock(type="image", source={"type": "unknown_type"})
-    ]
-    messages = [MockMessage("user", content)]
-    with pytest.raises(OpenAIConversionError, match="unsupported source type"):
+    with pytest.raises(OpenAIConversionError, match=error):
         AnthropicToOpenAIConverter.convert_messages(messages)
 
 
 def test_convert_user_message_image_empty_url_raises():
-    content = [
-        MockBlock(type="image", source={"type": "url", "url": ""})
-    ]
+    content = [MockBlock(type="image", source={"type": "url", "url": ""})]
     messages = [MockMessage("user", content)]
     with pytest.raises(OpenAIConversionError, match="no URL was provided"):
         AnthropicToOpenAIConverter.convert_messages(messages)
 
 
 def test_convert_user_message_image_missing_url_raises():
-    content = [
-        MockBlock(type="image", source={"type": "url"})
-    ]
+    content = [MockBlock(type="image", source={"type": "url"})]
     messages = [MockMessage("user", content)]
     with pytest.raises(OpenAIConversionError, match="no URL was provided"):
         AnthropicToOpenAIConverter.convert_messages(messages)
@@ -787,9 +1053,15 @@ def test_convert_user_message_interleaved_image_text_order():
     """Interleaved image and text blocks preserve original order."""
     content = [
         MockBlock(type="text", text="First"),
-        MockBlock(type="image", source={"type": "base64", "media_type": "image/png", "data": "A"}),
+        MockBlock(
+            type="image",
+            source={"type": "base64", "media_type": "image/png", "data": "A"},
+        ),
         MockBlock(type="text", text="Second"),
-        MockBlock(type="image", source={"type": "base64", "media_type": "image/png", "data": "B"}),
+        MockBlock(
+            type="image",
+            source={"type": "base64", "media_type": "image/png", "data": "B"},
+        ),
         MockBlock(type="text", text="Third"),
     ]
     messages = [MockMessage("user", content)]
@@ -808,9 +1080,13 @@ def test_convert_user_message_interleaved_image_text_order():
 def test_convert_user_message_interleaved_with_url_images():
     """Interleaved text and URL images preserve order."""
     content = [
-        MockBlock(type="image", source={"type": "url", "url": "https://example.com/1.png"}),
+        MockBlock(
+            type="image", source={"type": "url", "url": "https://example.com/1.png"}
+        ),
         MockBlock(type="text", text="Between"),
-        MockBlock(type="image", source={"type": "url", "url": "https://example.com/2.png"}),
+        MockBlock(
+            type="image", source={"type": "url", "url": "https://example.com/2.png"}
+        ),
     ]
     messages = [MockMessage("user", content)]
     result = AnthropicToOpenAIConverter.convert_messages(messages)
@@ -1126,6 +1402,45 @@ def test_openai_build_accepts_declared_native_top_level_hints() -> None:
     assert "output_config" not in body
     assert "mcp_servers" not in body
     assert body["model"] == "m"
+
+
+def test_openai_build_converts_validated_anthropic_image_block() -> None:
+    request = MessagesRequest.model_validate(
+        {
+            "model": "vision-model",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": "image/webp",
+                                "data": "AAAA",
+                            },
+                        },
+                        {"type": "text", "text": "What is shown?"},
+                    ],
+                }
+            ],
+        }
+    )
+
+    body = build_base_request_body(request)
+
+    assert body["messages"] == [
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "image_url",
+                    "image_url": {"url": "data:image/webp;base64,AAAA"},
+                },
+                {"type": "text", "text": "What is shown?"},
+            ],
+        }
+    ]
 
 
 def test_openai_build_rejects_unknown_top_level_extras() -> None:

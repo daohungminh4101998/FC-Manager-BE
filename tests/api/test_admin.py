@@ -1,14 +1,18 @@
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+from free_claude_code.application.model_metadata import (
+    ProviderModelInfo,
+    ProviderModelRefreshResult,
+)
 from free_claude_code.config.admin.values import MASKED_SECRET
 from free_claude_code.config.server_urls import local_admin_url
 from free_claude_code.config.settings import Settings
-from tests.api.support import create_test_app
+from tests.api.support import create_test_app, provider_manager_for_app
 
 
 def _local_client(app):
@@ -27,6 +31,7 @@ def _clear_process_config(monkeypatch) -> None:
         "NVIDIA_NIM_API_KEY",
         "HUGGINGFACE_API_KEY",
         "OPENROUTER_API_KEY",
+        "OLLAMA_API_KEY",
         "ANTHROPIC_AUTH_TOKEN",
         "TELEGRAM_PROXY_URL",
         "FCC_ENV_FILE",
@@ -36,6 +41,7 @@ def _clear_process_config(monkeypatch) -> None:
         "SAMBANOVA_API_KEY",
         "HOST",
         "PORT",
+        "FCC_OPEN_BROWSER",
         "VOICE_NOTE_ENABLED",
         "WHISPER_DEVICE",
         "LOG_FILE",
@@ -101,6 +107,47 @@ def test_admin_static_hides_managed_source_label():
     assert "sourceEl.textContent = source" in script
 
 
+def test_admin_static_model_combobox_owns_dropdown_and_search_behavior():
+    script = Path("src/free_claude_code/api/admin_static/admin.js").read_text(
+        encoding="utf-8"
+    )
+    styles = Path("src/free_claude_code/api/admin_static/admin.css").read_text(
+        encoding="utf-8"
+    )
+
+    assert 'api("/admin/api/models" + (refresh ? "/refresh" : "")' in script
+    assert 'field.type === "model" || field.type === "optional_model"' in script
+    assert 'input.setAttribute("role", "combobox")' in script
+    assert 'listbox.setAttribute("role", "listbox")' in script
+    assert 'toggle.className = "model-combobox-toggle"' in script
+    assert "class ModelCombobox" in script
+    assert 'input.addEventListener("click", () => this.open())' in script
+    assert "value.toLocaleLowerCase().includes(normalizedQuery)" in script
+    assert 'event.key === "ArrowDown" || event.key === "ArrowUp"' in script
+    assert "this.setActive(this.visibleOptions.length - 1)" in script
+    assert 'event.key === "Enter"' in script
+    assert 'event.key === "Escape"' in script
+    assert 'document.createElement("datalist")' not in script
+    assert ".model-combobox-list" in styles
+    assert ".model-combobox-option.active" in styles
+    assert styles.count("background-image: var(--dropdown-chevron)") == 2
+
+
+def test_admin_static_model_combobox_preserves_custom_slugs_and_none_semantics():
+    script = Path("src/free_claude_code/api/admin_static/admin.js").read_text(
+        encoding="utf-8"
+    )
+
+    assert '? ["None", ...state.modelOptions]' in script
+    assert "You can still enter a custom slug." in script
+    assert 'input.dataset.fieldType === "optional_model"' in script
+    assert 'return "";' in script
+    assert "await hydrateModelOptions();" in script
+    assert "Model fields remain editable" in script
+    assert "result.failed_providers || []" in script
+    assert '"warn"' in script
+
+
 def test_admin_config_masks_secrets_and_exposes_manifest(monkeypatch, tmp_path):
     _set_home(monkeypatch, tmp_path)
     _clear_process_config(monkeypatch)
@@ -111,6 +158,8 @@ def test_admin_config_masks_secrets_and_exposes_manifest(monkeypatch, tmp_path):
     assert response.status_code == 200
     body = response.json()
     keys = {field["key"] for field in body["fields"]}
+    assert "MODEL_FABLE" in keys
+    assert "ENABLE_FABLE_THINKING" in keys
     assert "ANTHROPIC_AUTH_TOKEN" in keys
     assert "OPENROUTER_API_KEY" in keys
     assert "FIREWORKS_API_KEY" in keys
@@ -122,6 +171,8 @@ def test_admin_config_masks_secrets_and_exposes_manifest(monkeypatch, tmp_path):
     assert "SAMBANOVA_API_KEY" in keys
     assert "TELEGRAM_PROXY_URL" in keys
     assert "CEREBRAS_API_KEY" in keys
+    assert "OLLAMA_API_KEY" in keys
+    assert "FCC_OPEN_BROWSER" in keys
     assert "ZAI_BASE_URL" not in keys
     assert "CLAUDE_WORKSPACE" not in keys
     assert "CLAUDE_CLI_BIN" not in keys
@@ -136,6 +187,25 @@ def test_admin_config_masks_secrets_and_exposes_manifest(monkeypatch, tmp_path):
         field for field in body["fields"] if field["key"] == "TELEGRAM_PROXY_URL"
     )
     assert telegram_proxy_field["secret"] is True
+    open_browser_field = next(
+        field for field in body["fields"] if field["key"] == "FCC_OPEN_BROWSER"
+    )
+    assert open_browser_field["type"] == "boolean"
+    assert open_browser_field["value"] == "true"
+    assert open_browser_field["restart_required"] is False
+    model_field_types = {
+        field["key"]: field["type"]
+        for field in body["fields"]
+        if field["key"]
+        in {"MODEL", "MODEL_FABLE", "MODEL_OPUS", "MODEL_SONNET", "MODEL_HAIKU"}
+    }
+    assert model_field_types == {
+        "MODEL": "model",
+        "MODEL_FABLE": "optional_model",
+        "MODEL_OPUS": "optional_model",
+        "MODEL_SONNET": "optional_model",
+        "MODEL_HAIKU": "optional_model",
+    }
     restart_required = {
         field["key"] for field in body["fields"] if field["restart_required"] is True
     }
@@ -149,6 +219,80 @@ def test_admin_config_masks_secrets_and_exposes_manifest(monkeypatch, tmp_path):
         "LOG_RAW_CLI_DIAGNOSTICS",
         "LOG_MESSAGING_ERROR_DETAILS",
     } <= restart_required
+
+
+def test_admin_models_include_configured_and_cached_canonical_slugs():
+    settings = Settings()
+    settings.model = "nvidia_nim/configured-model"
+    settings.model_opus = "open_router/anthropic/configured-opus"
+    settings.open_router_api_key = "open-router-key"
+    app = create_test_app(settings)
+    provider_manager_for_app(app).cache_model_infos(
+        "open_router",
+        {
+            ProviderModelInfo("anthropic/configured-opus"),
+            ProviderModelInfo("meta/llama-3.3"),
+        },
+    )
+
+    response = _local_client(app).get("/admin/api/models")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "models": [
+            "nvidia_nim/configured-model",
+            "open_router/anthropic/configured-opus",
+            "open_router/meta/llama-3.3",
+        ],
+        "failed_providers": [],
+    }
+
+
+def test_admin_model_refresh_returns_the_updated_canonical_catalog():
+    settings = Settings()
+    settings.model = "deepseek/deepseek-chat"
+    settings.deepseek_api_key = "deepseek-key"
+    app = create_test_app(settings)
+    runtime = app.state.services.admin
+
+    async def refresh_models() -> ProviderModelRefreshResult:
+        provider_manager_for_app(app).cache_model_infos(
+            "deepseek",
+            {ProviderModelInfo("deepseek-reasoner")},
+        )
+        return ProviderModelRefreshResult(refreshed_provider_ids=("deepseek",))
+
+    runtime.refresh_models = AsyncMock(side_effect=refresh_models)
+
+    response = _local_client(app).post("/admin/api/models/refresh")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "models": ["deepseek/deepseek-chat", "deepseek/deepseek-reasoner"],
+        "failed_providers": [],
+    }
+    runtime.refresh_models.assert_awaited_once_with()
+
+
+def test_admin_model_refresh_reports_partial_provider_failures():
+    settings = Settings()
+    settings.model = "deepseek/deepseek-chat"
+    app = create_test_app(settings)
+    runtime = app.state.services.admin
+    runtime.refresh_models = AsyncMock(
+        return_value=ProviderModelRefreshResult(
+            refreshed_provider_ids=("deepseek",),
+            failed_provider_ids=("open_router",),
+        )
+    )
+
+    response = _local_client(app).post("/admin/api/models/refresh")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "models": ["deepseek/deepseek-chat"],
+        "failed_providers": ["open_router"],
+    }
 
 
 def test_admin_config_preserves_managed_env_source_contract(monkeypatch, tmp_path):
@@ -166,6 +310,30 @@ def test_admin_config_preserves_managed_env_source_contract(monkeypatch, tmp_pat
     model_field = next(field for field in body["fields"] if field["key"] == "MODEL")
     assert model_field["source"] == "managed_env"
     assert model_field["locked"] is False
+
+
+def test_admin_apply_persists_open_browser_for_next_launch(monkeypatch, tmp_path):
+    _set_home(monkeypatch, tmp_path)
+    _clear_process_config(monkeypatch)
+    app = create_test_app()
+
+    response = _local_client(app).post(
+        "/admin/api/config/apply",
+        json={"values": {"FCC_OPEN_BROWSER": False}},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["applied"] is True
+    assert body["pending_fields"] == []
+    assert body["restart"] == {
+        "required": False,
+        "automatic": False,
+        "admin_url": None,
+        "fields": [],
+    }
+    managed_env = tmp_path / ".fcc" / ".env"
+    assert "FCC_OPEN_BROWSER=false" in managed_env.read_text(encoding="utf-8")
 
 
 def test_admin_apply_masks_telegram_proxy_credentials(monkeypatch, tmp_path):

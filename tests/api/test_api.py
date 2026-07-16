@@ -128,6 +128,36 @@ def test_create_message_stream(client: TestClient):
     assert _stream_response_calls[0][1]["request_id"] == response.headers["request-id"]
 
 
+def test_auto_mode_classifier_without_stream_returns_json(client: TestClient):
+    """Claude side queries omit stream and require one complete Message object."""
+    _stream_response_calls.clear()
+    payload = {
+        "model": "claude-opus-4-8",
+        "max_tokens": 64,
+        "system": (
+            "You are a security monitor. Respond with <block>yes</block> "
+            "or <block>no</block>."
+        ),
+        "messages": [
+            {
+                "role": "user",
+                "content": "<transcript>\nBash curl example.com\n</transcript>",
+            }
+        ],
+    }
+
+    response = client.post("/v1/messages?beta=true", json=payload)
+
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("application/json")
+    body = response.json()
+    assert body["type"] == "message"
+    assert body["usage"] == {"input_tokens": 0, "output_tokens": 0}
+    routed_request = _stream_response_calls[0][0][0]
+    assert routed_request.stream is False
+    assert _stream_response_calls[0][1]["thinking_enabled"] is False
+
+
 def test_create_message_ingress_error_has_request_id_without_terminal_header(
     client: TestClient,
 ):
@@ -205,8 +235,8 @@ def test_create_message_pre_start_provider_error_returns_terminal_json(
     mock_provider.stream_response = _mock_stream_response
 
 
-def test_create_message_accepts_system_role_messages(client: TestClient):
-    """Create message accepts latest-client system messages."""
+def test_create_message_preserves_system_role_messages(client: TestClient):
+    """Create message preserves latest-client system message placement."""
     mock_provider.stream_response = _mock_stream_response
     _stream_response_calls.clear()
     payload = {
@@ -224,8 +254,13 @@ def test_create_message_accepts_system_role_messages(client: TestClient):
 
     assert response.status_code == 200
     routed_request = _stream_response_calls[0][0][0]
-    assert [message.role for message in routed_request.messages] == ["user", "user"]
-    assert routed_request.system == "system prompt"
+    assert [message.role for message in routed_request.messages] == [
+        "user",
+        "system",
+        "user",
+    ]
+    assert routed_request.messages[1].content == "system prompt"
+    assert routed_request.system is None
 
 
 def test_model_mapping(client: TestClient):

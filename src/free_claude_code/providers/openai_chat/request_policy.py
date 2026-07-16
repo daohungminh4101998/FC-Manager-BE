@@ -37,6 +37,7 @@ def build_openai_chat_request_body(
     request_data: MessagesRequest,
     *,
     thinking_enabled: bool,
+    reasoning_history_enabled: bool | None = None,
     policy: OpenAIChatRequestPolicy,
     postprocessors: Iterable[OpenAIChatPostprocessor] = (),
 ) -> dict[str, Any]:
@@ -48,12 +49,13 @@ def build_openai_chat_request_body(
         len(request_data.messages),
     )
     try:
-        reasoning_replay = policy.reasoning_replay
-        if reasoning_replay is None:
+        if reasoning_history_enabled is None:
+            reasoning_history_enabled = thinking_enabled
+        if not reasoning_history_enabled:
+            reasoning_replay = ReasoningReplayMode.DISABLED
+        else:
             reasoning_replay = (
-                ReasoningReplayMode.REASONING_CONTENT
-                if thinking_enabled
-                else ReasoningReplayMode.DISABLED
+                policy.reasoning_replay or ReasoningReplayMode.REASONING_CONTENT
             )
         body = build_base_request_body(
             request_data,

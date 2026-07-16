@@ -19,7 +19,7 @@ from free_claude_code.config.model_refs import (
     parse_provider_type,
 )
 from free_claude_code.config.nim import NimSettings
-from free_claude_code.config.paths import default_claude_workspace_path
+from free_claude_code.config.paths import messaging_state_dir_path
 
 
 class TestSettings:
@@ -55,6 +55,15 @@ class TestSettings:
         assert settings.log_raw_sse_events is False
         assert settings.debug_platform_edits is False
         assert settings.debug_subagent_stack is False
+        assert settings.open_admin_browser is True
+
+    def test_open_admin_browser_loads_from_environment(self, monkeypatch):
+        from free_claude_code.config.settings import Settings
+
+        monkeypatch.setenv("FCC_OPEN_BROWSER", "false")
+        monkeypatch.setitem(Settings.model_config, "env_file", ())
+
+        assert Settings().open_admin_browser is False
 
     def test_default_claude_workspace_uses_fcc_home(self, monkeypatch, tmp_path):
         """Unset CLAUDE_WORKSPACE stores agent data under the fixed path helper."""
@@ -67,7 +76,7 @@ class TestSettings:
 
         settings = Settings()
 
-        assert default_claude_workspace_path() == tmp_path / ".fcc" / "agent_workspace"
+        assert messaging_state_dir_path() == tmp_path / ".fcc" / "agent_workspace"
         assert not hasattr(settings, "claude_workspace")
 
     def test_server_log_path_uses_fcc_home(self, monkeypatch, tmp_path):
@@ -112,7 +121,7 @@ class TestSettings:
 
         settings = Settings()
 
-        assert default_claude_workspace_path() == tmp_path / ".fcc" / "agent_workspace"
+        assert messaging_state_dir_path() == tmp_path / ".fcc" / "agent_workspace"
         assert not hasattr(settings, "claude_workspace")
 
     def test_explicit_claude_workspace_is_ignored(self, monkeypatch, tmp_path):
@@ -127,7 +136,7 @@ class TestSettings:
 
         settings = Settings()
 
-        assert default_claude_workspace_path() == tmp_path / ".fcc" / "agent_workspace"
+        assert messaging_state_dir_path() == tmp_path / ".fcc" / "agent_workspace"
         assert not hasattr(settings, "claude_workspace")
 
     def test_explicit_claude_cli_bin_is_ignored(self, monkeypatch):
@@ -160,7 +169,7 @@ class TestSettings:
             )
         )
 
-        assert default_claude_workspace_path() == tmp_path / ".fcc" / "agent_workspace"
+        assert messaging_state_dir_path() == tmp_path / ".fcc" / "agent_workspace"
         assert not hasattr(settings, "claude_workspace")
         assert not hasattr(settings, "claude_cli_bin")
 
@@ -217,6 +226,13 @@ class TestSettings:
 
         monkeypatch.setenv("OLLAMA_BASE_URL", "http://localhost:11434/v1")
         assert Settings().ollama_base_url == "http://localhost:11434/v1"
+
+    def test_ollama_cloud_api_key_from_env(self, monkeypatch):
+        from free_claude_code.config.settings import Settings
+
+        monkeypatch.setenv("OLLAMA_API_KEY", "ollama-cloud-key")
+
+        assert Settings().ollama_api_key == "ollama-cloud-key"
 
     def test_provider_rate_limit_from_env(self, monkeypatch):
         """PROVIDER_RATE_LIMIT env var is loaded into settings."""
@@ -373,10 +389,12 @@ class TestSettings:
         """Per-model thinking env vars are loaded into settings."""
         from free_claude_code.config.settings import Settings
 
+        monkeypatch.setenv("ENABLE_FABLE_THINKING", "true")
         monkeypatch.setenv("ENABLE_OPUS_THINKING", "true")
         monkeypatch.setenv("ENABLE_SONNET_THINKING", "false")
         monkeypatch.setenv("ENABLE_HAIKU_THINKING", "false")
         settings = Settings()
+        assert settings.enable_fable_thinking is True
         assert settings.enable_opus_thinking is True
         assert settings.enable_sonnet_thinking is False
         assert settings.enable_haiku_thinking is False
@@ -401,10 +419,12 @@ class TestSettings:
         from free_claude_code.config.settings import Settings
 
         monkeypatch.setenv("ENABLE_MODEL_THINKING", "false")
+        monkeypatch.setenv("ENABLE_FABLE_THINKING", "true")
         monkeypatch.setenv("ENABLE_OPUS_THINKING", "true")
         monkeypatch.setenv("ENABLE_HAIKU_THINKING", "false")
         settings = Settings()
         router = ModelRouter(settings)
+        assert router.resolve("claude-fable-5").thinking_enabled is True
         assert router.resolve("claude-opus-4-20250514").thinking_enabled is True
         assert router.resolve("claude-sonnet-4-20250514").thinking_enabled is False
         assert router.resolve("claude-haiku-4-20250514").thinking_enabled is False
@@ -710,6 +730,7 @@ class TestPerModelMapping:
         from free_claude_code.config.settings import Settings
 
         s = Settings()
+        assert s.model_fable is None
         assert s.model_opus is None
         assert s.model_sonnet is None
         assert s.model_haiku is None
@@ -722,7 +743,17 @@ class TestPerModelMapping:
         s = Settings()
         assert s.model_opus == "open_router/deepseek/deepseek-r1"
 
-    @pytest.mark.parametrize("env_var", ["MODEL_OPUS", "MODEL_SONNET", "MODEL_HAIKU"])
+    def test_model_fable_from_env(self, monkeypatch):
+        """MODEL_FABLE env var is loaded."""
+        from free_claude_code.config.settings import Settings
+
+        monkeypatch.setenv("MODEL_FABLE", "open_router/anthropic/claude-fable-5")
+        s = Settings()
+        assert s.model_fable == "open_router/anthropic/claude-fable-5"
+
+    @pytest.mark.parametrize(
+        "env_var", ["MODEL_FABLE", "MODEL_OPUS", "MODEL_SONNET", "MODEL_HAIKU"]
+    )
     def test_empty_model_override_env_is_unset(self, monkeypatch, env_var):
         """Empty per-model override env vars are treated as unset."""
         from free_claude_code.application.routing import ModelRouter
@@ -774,6 +805,11 @@ class TestPerModelMapping:
             ({"MODEL": "lmstudio/qwen2.5-7b"}, "lmstudio/qwen2.5-7b", None),
             ({"MODEL": "llamacpp/local-model"}, "llamacpp/local-model", None),
             ({"MODEL": "ollama/llama3.1"}, "ollama/llama3.1", None),
+            (
+                {"MODEL": "ollama_cloud/qwen3-coder:480b"},
+                "ollama_cloud/qwen3-coder:480b",
+                None,
+            ),
         ],
     )
     def test_settings_models_from_env(
@@ -828,6 +864,26 @@ class TestPerModelMapping:
         monkeypatch.setenv("MODEL_HAIKU", "invalid/model")
         with pytest.raises(ValidationError, match="Invalid provider"):
             Settings()
+
+    def test_model_fable_invalid_provider_raises(self, monkeypatch):
+        """MODEL_FABLE with invalid provider prefix raises ValidationError."""
+        from free_claude_code.config.settings import Settings
+
+        monkeypatch.setenv("MODEL_FABLE", "invalid/model")
+        with pytest.raises(ValidationError, match="Invalid provider"):
+            Settings()
+
+    def test_resolve_model_fable_override(self):
+        """ModelRouter returns model_fable for Fable model names."""
+        from free_claude_code.application.routing import ModelRouter
+        from free_claude_code.config.settings import Settings
+
+        s = Settings()
+        s.model_fable = "open_router/anthropic/claude-fable-5"
+        assert (
+            ModelRouter(s).resolve("claude-fable-5").provider_model_ref
+            == "open_router/anthropic/claude-fable-5"
+        )
 
     def test_resolve_model_opus_override(self):
         """ModelRouter returns model_opus for opus model names."""
@@ -897,6 +953,10 @@ class TestPerModelMapping:
         s.model = "nvidia_nim/fallback-model"
         router = ModelRouter(s)
         assert (
+            router.resolve("claude-fable-5").provider_model_ref
+            == "nvidia_nim/fallback-model"
+        )
+        assert (
             router.resolve("claude-opus-4-20250514").provider_model_ref
             == "nvidia_nim/fallback-model"
         )
@@ -951,6 +1011,7 @@ class TestPerModelMapping:
         assert parse_provider_type("lmstudio/qwen") == "lmstudio"
         assert parse_provider_type("llamacpp/model") == "llamacpp"
         assert parse_provider_type("ollama/llama3.1") == "ollama"
+        assert parse_provider_type("ollama_cloud/qwen3-coder:480b") == "ollama_cloud"
         assert parse_provider_type("wafer/DeepSeek-V4-Pro") == "wafer"
         assert parse_provider_type("minimax/MiniMax-M3") == "minimax"
         assert (
@@ -984,6 +1045,7 @@ class TestPerModelMapping:
         assert parse_model_name("lmstudio/qwen") == "qwen"
         assert parse_model_name("llamacpp/model") == "model"
         assert parse_model_name("ollama/llama3.1") == "llama3.1"
+        assert parse_model_name("ollama_cloud/qwen3-coder:480b") == "qwen3-coder:480b"
         assert parse_model_name("wafer/DeepSeek-V4-Pro") == "DeepSeek-V4-Pro"
         assert parse_model_name("minimax/MiniMax-M3") == "MiniMax-M3"
         assert (
@@ -1023,6 +1085,7 @@ class TestPerModelMapping:
         monkeypatch.setenv("WHISPER_MODEL", "openai/whisper-large-v3")
         s = Settings()
         s.model = "nvidia_nim/fallback"
+        s.model_fable = "open_router/anthropic/claude-fable-5"
         s.model_opus = "open_router/anthropic/claude-opus"
         s.model_sonnet = "nvidia_nim/fallback"
         s.model_haiku = None
@@ -1031,11 +1094,15 @@ class TestPerModelMapping:
 
         assert [ref.model_ref for ref in refs] == [
             "nvidia_nim/fallback",
+            "open_router/anthropic/claude-fable-5",
             "open_router/anthropic/claude-opus",
         ]
         assert refs[0].provider_id == "nvidia_nim"
         assert refs[0].model_id == "fallback"
         assert refs[0].sources == ("MODEL", "MODEL_SONNET")
         assert refs[1].provider_id == "open_router"
-        assert refs[1].model_id == "anthropic/claude-opus"
-        assert refs[1].sources == ("MODEL_OPUS",)
+        assert refs[1].model_id == "anthropic/claude-fable-5"
+        assert refs[1].sources == ("MODEL_FABLE",)
+        assert refs[2].provider_id == "open_router"
+        assert refs[2].model_id == "anthropic/claude-opus"
+        assert refs[2].sources == ("MODEL_OPUS",)

@@ -11,15 +11,15 @@ and how contributors should extend it.
 ## System Overview
 
 Free Claude Code is a local proxy for agent clients. It accepts Anthropic
-Messages traffic from Claude Code clients and OpenAI Responses traffic from Codex
-clients, routes the request to a configured upstream provider, and preserves the
-wire protocol expected by the caller.
+Messages traffic from Claude Code and Pi clients and OpenAI Responses traffic
+from Codex clients, routes the request to a configured upstream provider, and
+preserves the wire protocol expected by the caller.
 
 There are three runtime surfaces:
 
 - HTTP proxy: FastAPI routes expose Anthropic-compatible, Responses-compatible,
   health, model-listing, stop, and admin endpoints.
-- CLI launchers: wrapper entrypoints prepare Claude Code and Codex environments
+- CLI launchers: wrapper entrypoints prepare Claude Code, Codex, and Pi sessions
   so they target the local proxy.
 - Messaging bridge: optional Discord or Telegram adapters turn chat messages
   into managed client CLI sessions.
@@ -28,6 +28,7 @@ There are three runtime surfaces:
 flowchart LR
     ClaudeCode[Claude Code CLI and Extensions] --> ProxyAPI[FastAPI Proxy]
     Codex[Codex CLI and Extensions] --> ProxyAPI
+    Pi[Pi Coding Agent] --> ProxyAPI
     AdminUI[Local Admin UI] --> ProxyAPI
     Bots[Discord or Telegram Bots] --> Messaging[Messaging Bridge]
     Messaging --> ClientCLI[Managed Client CLI Sessions]
@@ -123,8 +124,8 @@ of the FCC release version. It reads installed distribution metadata for
 FastAPI/OpenAPI, FCC-owned CLI `--version` output, and the outbound web-tools
 user agent. A source-only checkout without installed metadata reports the
 explicit `0+unknown` fallback; runtime code never parses `pyproject.toml` or
-duplicates a release literal. Claude and Codex launcher arguments remain
-transparent to their wrapped clients.
+duplicates a release literal. Client launcher arguments remain transparent to
+their wrapped clients except for FCC-owned ephemeral provider configuration.
 
 The main ownership rule is that Anthropic and Responses protocol schemas and
 shared protocol behavior belong in [src/free_claude_code/core/](src/free_claude_code/core/), while request routing and
@@ -156,6 +157,9 @@ for real prompts against supported providers:
   Codex relies on, including native/interleaved reasoning, function and custom
   tool calls, generated `/model` catalog support, Responses stream lifecycle
   events, and Responses-to-Anthropic conversion at the adapter boundary.
+- `fcc-pi`, Pi, and the Anthropic-compatible proxy behavior Pi relies on,
+  including an FCC-scoped model catalog, streaming text and reasoning, and tool
+  use/results.
 - Configured Discord and Telegram messaging bridges, including command handling,
   reply-based conversation branches, status updates, transcript rendering,
   managed Claude/Codex task execution where configured, task stop/clear flows,
@@ -208,12 +212,13 @@ Console scripts are registered in [pyproject.toml](pyproject.toml):
 - `fcc-init` calls `free_claude_code.cli.entrypoints:init`.
 - `fcc-claude` calls `free_claude_code.cli.launchers.claude:launch`.
 - `fcc-codex` calls `free_claude_code.cli.launchers.codex:launch`.
+- `fcc-pi` calls `free_claude_code.cli.launchers.pi:launch`.
 
 [scripts/install.sh](scripts/install.sh) and [scripts/install.ps1](scripts/install.ps1)
 install or update the uv tool plus optional voice extras. [scripts/uninstall.sh](scripts/uninstall.sh)
 and [scripts/uninstall.ps1](scripts/uninstall.ps1) remove only the FCC uv tool and always
 delete the managed `~/.fcc/` tree from [config/paths.py](src/free_claude_code/config/paths.py); they do not remove
-uv, Claude Code, Codex, or uv-managed Python runtimes. [scripts/ci.sh](scripts/ci.sh) and
+uv, Claude Code, Codex, Pi, or uv-managed Python runtimes. [scripts/ci.sh](scripts/ci.sh) and
 [scripts/ci.ps1](scripts/ci.ps1) mirror [.github/workflows/tests.yml](.github/workflows/tests.yml)
 for local pre-push verification.
 
@@ -300,15 +305,15 @@ source detection for startup warnings also belongs to `src/free_claude_code/conf
 - config directory: `~/.fcc`;
 - managed env file: `~/.fcc/.env`;
 - generated Codex model catalog: `~/.fcc/codex-model-catalog.json`;
-- agent workspace: `~/.fcc/agent_workspace`;
+- messaging state directory: `~/.fcc/agent_workspace`;
 - server log: `~/.fcc/logs/server.log`.
 
 Model routing configuration is tiered:
 
 - `MODEL` is the fallback provider-prefixed model ref.
-- `MODEL_OPUS`, `MODEL_SONNET`, and `MODEL_HAIKU` override Claude model tiers.
+- `MODEL_FABLE`, `MODEL_OPUS`, `MODEL_SONNET`, and `MODEL_HAIKU` override Claude model tiers.
 - `ENABLE_MODEL_THINKING` is the global thinking switch.
-- `ENABLE_OPUS_THINKING`, `ENABLE_SONNET_THINKING`, and
+- `ENABLE_FABLE_THINKING`, `ENABLE_OPUS_THINKING`, `ENABLE_SONNET_THINKING`, and
   `ENABLE_HAIKU_THINKING` optionally override thinking by tier.
 
 [config/model_refs.py](src/free_claude_code/config/model_refs.py) owns provider-prefixed model ref
@@ -348,11 +353,12 @@ and non-local origins.
 
 Admin routes live beside these in [api/admin_routes.py](src/free_claude_code/api/admin_routes.py).
 
-Authentication is handled by `require_api_key()` in
+Authentication is handled by `require_proxy_auth()` in
 [api/dependencies.py](src/free_claude_code/api/dependencies.py). If `ANTHROPIC_AUTH_TOKEN` is blank,
-proxy auth is disabled. Otherwise the token may be supplied through `x-api-key`,
-`Authorization: Bearer ...`, or `anthropic-auth-token`. Comparisons use
-constant-time matching.
+proxy auth is disabled. Otherwise FCC accepts exactly `Authorization: Bearer
+<token>`. Other credential headers are ignored, so a stale provider API key
+cannot mask valid proxy authorization. The complete bearer token is compared
+in constant time; no model suffix or other token mutation is accepted.
 
 HTTP request correlation is owned at ingress. A pure ASGI boundary creates one
 opaque FCC request ID before routing, places it in log context and request state,
@@ -390,7 +396,8 @@ response. Once FCC has finalized the failure, the response includes
 without causing a second client retry loop. After the first chunk has escaped,
 HTTP status is committed; Messages emits an Anthropic `event: error` and closes
 without a synthetic `message_stop`; Responses emits `response.failed` with the
-original response ID. Non-streaming Messages aggregate internally and return
+original response ID. Messages are non-streaming unless the client explicitly
+sets `stream: true`. Non-streaming Messages aggregate internally and return
 non-2xx JSON for any terminal stream error, discarding incomplete content rather
 than presenting a partial success.
 
@@ -423,7 +430,7 @@ sequenceDiagram
     participant Provider
 
     Client->>Route: POST /v1/messages
-    Route->>Route: require_api_key
+    Route->>Route: require_proxy_auth
     Route->>Manager: acquire current generation
     Manager-->>Route: Lease(settings, provider resolver)
     Route->>Handler: create message
@@ -455,7 +462,7 @@ It supports two forms:
 - Gateway model IDs decoded by [core/gateway_model_ids.py](src/free_claude_code/core/gateway_model_ids.py).
 
 If the incoming model is not direct, `ModelRouter` maps it by Claude tier. Names
-containing `opus`, `sonnet`, or `haiku` use the matching tier override when set,
+containing `fable`, `opus`, `sonnet`, or `haiku` use the matching tier override when set,
 otherwise they fall back to `MODEL`.
 
 The router also resolves thinking. Gateway model IDs can force thinking on or
@@ -537,9 +544,10 @@ compatibility layer.
 There is one upstream provider family:
 [providers/openai_chat/](src/free_claude_code/providers/openai_chat/) implements the concrete
 `OpenAIChatProvider` used by every OpenAI-compatible `/chat/completions`
-upstream. `OpenAIChatProfile` contains immutable request policy,
-postprocessors, and base-URL normalization for ordinary vendors. Configuration
-differences therefore remain data rather than empty subclasses. The package also
+upstream. `OpenAIChatProfile` contains immutable request policy, its standard
+streamed-reasoning field, postprocessors, and base-URL normalization for
+ordinary vendors. Configuration differences therefore remain data rather than
+empty subclasses. The package also
 owns the exactly typed private per-request runner, recovery operations, tool-call
 assembly, and streamed usage handling. No obsolete generic transport namespace
 or untyped provider backchannel remains.
@@ -555,11 +563,18 @@ thinking replay selection, `extra_body`, and chat-completion field normalization
 Specialized provider packages remain only for true upstream quirks such as
 Gemini thought signatures, NIM tool-schema aliases, retry downgrades, and NVCF
 deployment-failure classification, or DeepSeek attachment/tool/thinking
-compatibility. Ollama, llama.cpp, and LM Studio use their OpenAI-compatible Chat
-Completions endpoints like the remote providers. DeepSeek intentionally uses its
+compatibility. Local Ollama, Ollama Cloud, llama.cpp, and LM Studio all use the
+same OpenAI-compatible Chat Completions provider family;
+Ollama's standard `reasoning` delta and history field are profile data rather
+than a specialized adapter. DeepSeek intentionally uses its
 OpenAI-compatible Chat Completions endpoint because that is the endpoint that
 reports prompt-cache hit/miss counters; the provider maps those counters back
-into Anthropic usage fields for Claude-compatible clients. Cloudflare uses its
+into Anthropic usage fields for Claude-compatible clients. DeepSeek reasoning
+history is serialized per assistant turn: non-tool reasoning is omitted from
+its first replay, while tool-call reasoning is retained independently of the
+next generation's thinking mode. Append-only conversations therefore keep an
+identical message prefix without violating DeepSeek's tool-call replay contract.
+Cloudflare uses its
 account-scoped Workers AI OpenAI-compatible Chat Completions endpoint for
 `@cf/...` model IDs, while account ID composition, model search, and
 Cloudflare-specific reasoning deltas stay in the Cloudflare provider client.
@@ -626,13 +641,28 @@ usage quirks such as DeepSeek prompt-cache counters.
   content/tool/thinking blocks, and Anthropic response envelopes;
 - trace-safe request snapshots stay beside those models so the generic trace
   module remains protocol-independent and import-order safe;
-- content and message conversion for OpenAI-compatible upstreams;
+- text, image, and message conversion for OpenAI-compatible upstreams;
 - request serialization primitives shared by provider request policies;
 - tool schema and tool-result handling;
 - thinking block handling;
 - stream lifecycle through `src/free_claude_code/core/anthropic/streaming`, including the neutral
   stream ledger, Anthropic SSE emitter, continuation-body construction, and tool repair;
 - token counting and Anthropic-owned failure-kind-to-wire mapping.
+
+Anthropic request models validate transcript data without merging, hoisting, or
+reordering semantically meaningful message roles. Top-level `system` content
+stays distinct from inline `system` messages. Target-protocol conversion owns
+their representation: neutral OpenAI Chat conversion preserves inline role and
+order, and rejects unrepresentable blocks instead of dropping them. Any
+provider-specific deviation belongs in an explicit request policy backed by a
+known upstream incompatibility.
+
+User image conversion is a pure protocol operation. Core maps Anthropic base64
+and URL image sources to ordered OpenAI `image_url` content parts without
+fetching remote content. Provider adapters do not gate that conversion behind a
+provider-wide vision flag; the selected upstream model owns image capability,
+while any deliberate provider-specific attachment removal remains explicit
+compatibility policy.
 
 Shared stream behavior lives under
 [src/free_claude_code/core/anthropic/streaming/](src/free_claude_code/core/anthropic/streaming/). The shared layer owns the
@@ -755,6 +785,10 @@ common low-value client requests before they reach a provider:
 - suggestion mode;
 - filepath extraction.
 
+Detection derives a read-only semantic view: inline `system` messages contribute
+system context but are not counted as conversational turns. The original
+request remains ordered and unchanged for provider execution.
+
 The Messages handler runs these only after model routing and after local server-tool
 handling. Each optimization is controlled by settings flags.
 
@@ -777,14 +811,24 @@ otherwise the Messages handler rejects them before provider execution.
 
 ## CLI Launchers And Managed Claude
 
+[cli/proxy_auth.py](src/free_claude_code/cli/proxy_auth.py) owns the neutral
+proxy-auth token policy shared by client launchers. A blank configured token
+becomes the local-only `fcc-no-auth` sentinel so clients cross their login gates
+while FCC continues to run without API authentication.
+
+[cli/claude_env.py](src/free_claude_code/cli/claude_env.py) owns the canonical
+Claude Code proxy environment used by every FCC-launched Claude process. It
+strips inherited `ANTHROPIC_*` variables, sets `ANTHROPIC_BASE_URL`, enables
+gateway model discovery, configures the auto-compact window, disables
+nonessential Anthropic traffic, and always sets `ANTHROPIC_AUTH_TOKEN`. Blank
+proxy auth uses the shared local-only sentinel so Claude Code reaches the proxy
+instead of stopping at its login gate.
+
 [cli/launchers/claude.py](src/free_claude_code/cli/launchers/claude.py) owns the installed
 `fcc-claude` launcher:
 
-- `fcc-claude` strips inherited `ANTHROPIC_*` variables, sets
-  `ANTHROPIC_BASE_URL`, enables gateway model discovery, configures the
-  auto-compact window, and always sets `ANTHROPIC_AUTH_TOKEN`. Blank proxy auth
-  becomes the local-only `fcc-no-auth` sentinel so Claude Code reaches the proxy
-  instead of stopping at its login gate.
+- `fcc-claude` applies the shared proxy environment without changing the user's
+  Claude command arguments.
 
 [cli/launchers/codex.py](src/free_claude_code/cli/launchers/codex.py) owns the installed
 `fcc-codex` launcher:
@@ -798,17 +842,40 @@ otherwise the Messages handler rejects them before provider execution.
   `model_catalog_json` file under `~/.fcc/`, and injects that path so Codex's
   native `/model` picker lists FCC provider slugs. Catalog generation is
   fail-open: launch continues with a warning if the catalog cannot be prepared.
-- It stores the proxy auth token in `FCC_CODEX_API_KEY` for Codex to read.
+- Catalog discovery and inference both authenticate with HTTP bearer authorization.
+- It stores the proxy auth token in `FCC_CODEX_API_KEY` for Codex's provider
+  `env_key` to read. This process-local variable is a client credential carrier,
+  not a second FCC setting.
+
+[cli/launchers/pi.py](src/free_claude_code/cli/launchers/pi.py) owns the installed
+`fcc-pi` launcher and [cli/launchers/pi_extension.ts](src/free_claude_code/cli/launchers/pi_extension.ts)
+is its bundled Pi adapter:
+
+- Session commands load the extension from its absolute installed path and
+  scope Pi to the ephemeral `free-claude-code/**` provider, whose model IDs
+  retain FCC's nested `provider/model` routing reference.
+- The extension fetches FCC's `/v1/models` catalog before registration, projects
+  only routable provider-model IDs, and registers an `anthropic-messages`
+  provider targeting the local proxy. Catalog failure is fail-closed so Pi never
+  silently falls back to a different provider.
+- Catalog discovery and provider inference use HTTP bearer authorization. Pi's
+  provider API-key field remains its process-local credential carrier.
+- FCC connection values live only in child-process `FCC_PI_*` variables. Native
+  Pi credentials and persistent configuration remain untouched.
+- Pi package-management, configuration, help, and version commands pass through
+  unchanged because they do not create an FCC-backed session.
 
 [cli/managed/](src/free_claude_code/cli/managed/) owns managed Claude Code subprocesses used by
-Discord and Telegram messaging. Managed task invocations set
-`ANTHROPIC_API_URL`, `ANTHROPIC_BASE_URL`, gateway model discovery,
-non-interactive terminal settings, optional `--resume`, optional
-`--fork-session`, `--model opus`, and `--output-format stream-json`. Messaging
-pins this Claude tier alias so phone sessions route through `MODEL_OPUS` or the
-`MODEL` fallback instead of inheriting a user's interactive `/model` picker
-state. The managed session parser extracts persistent Claude session IDs and
-yields Claude stream-json events to the messaging event parser. Managed Claude
+Discord and Telegram messaging. Managed task invocations extend the same proxy
+environment only with non-interactive terminal settings, optional `--resume`,
+optional `--fork-session`, `--model fable`, and `--output-format stream-json`.
+Messaging pins this Claude tier alias so phone sessions route through
+`MODEL_FABLE` or the `MODEL` fallback instead of inheriting a user's interactive
+`/model` picker state. Managed execution does not override Claude's
+`plansDirectory`; plan files use Claude's native user-level location so the
+project workspace may reside on any filesystem volume. The managed session
+parser extracts persistent Claude session IDs and yields Claude stream-json
+events to the messaging event parser. Managed Claude
 also owns subprocess stderr diagnostic classification so known benign Claude
 Code notices do not become messaging task errors, while unknown stderr remains
 fatal. Before subprocess stop, the manager marks the session closing so new
@@ -821,9 +888,9 @@ reports a count-only failure, and leaves failures available for the next cleanup
 attempt. Real-session registration is collision-safe and becomes durable tree
 state only after the manager accepts it.
 
-Codex is supported through `fcc-codex` and Codex extensions. FCC does not keep an
-internal managed-Codex session runner because no user-facing messaging setting
-selects Codex for Discord or Telegram.
+Codex and Pi are supported through their installed launchers. FCC does not keep
+internal managed session runners for them because no user-facing messaging
+setting selects either client for Discord or Telegram.
 
 ## Messaging Architecture
 
@@ -1062,7 +1129,7 @@ reported and skipped because assigning it to an inferred chat would violate the
 same ownership boundary.
 
 [messaging/session/](src/free_claude_code/messaging/session/) persists typed conversation snapshots
-and message IDs to a JSON file under the managed agent workspace.
+and message IDs to a JSON file under the managed messaging state directory.
 `SessionStore` reads existing `sessions.json` files but exposes typed snapshot
 APIs to runtime code and deep-copies snapshot ingress and egress so no caller
 shares mutable persisted state. Debounced atomic writes live in

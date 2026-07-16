@@ -14,6 +14,7 @@ import free_claude_code.cli.managed as cli_managed
 import free_claude_code.messaging.session as messaging_session
 import free_claude_code.messaging.workflow as messaging_workflow_module
 from free_claude_code.application.errors import ApplicationUnavailableError
+from free_claude_code.application.model_metadata import ProviderModelRefreshResult
 from free_claude_code.application.ports import StopResult
 from free_claude_code.config.admin.persistence import (
     PreparedAdminUpdate,
@@ -27,8 +28,8 @@ from free_claude_code.config.env_files import (
     process_env_key_is_effective,
 )
 from free_claude_code.config.model_refs import parse_provider_type
-from free_claude_code.config.paths import default_claude_workspace_path
-from free_claude_code.config.server_urls import local_admin_url
+from free_claude_code.config.paths import messaging_state_dir_path
+from free_claude_code.config.server_urls import local_admin_url, local_proxy_root_url
 from free_claude_code.config.settings import Settings, get_settings
 from free_claude_code.messaging.platforms import factory as messaging_platform_factory
 from free_claude_code.messaging.platforms.factory import MessagingPlatformOptions
@@ -244,14 +245,8 @@ class ApplicationRuntime:
             "models": sorted(info.model_id for info in infos),
         }
 
-    async def refresh_models(self) -> dict[str, Any]:
-        await self.provider_manager.refresh_model_list_cache()
-        return {
-            "cached_models": {
-                provider_id: sorted(model_ids)
-                for provider_id, model_ids in self.provider_manager.cached_model_ids().items()
-            }
-        }
+    async def refresh_models(self) -> ProviderModelRefreshResult:
+        return await self.provider_manager.refresh_model_list_cache()
 
     async def request_restart(self) -> None:
         callback = self._restart_callback
@@ -362,16 +357,14 @@ class ApplicationRuntime:
             else os.getcwd()
         )
         os.makedirs(workspace, exist_ok=True)
-        data_path = os.path.abspath(default_claude_workspace_path())
+        data_path = os.path.abspath(messaging_state_dir_path())
         os.makedirs(data_path, exist_ok=True)
         allowed_dirs = [workspace] if settings.allowed_dir else []
-        plans_dir_abs = os.path.abspath(os.path.join(data_path, "plans"))
 
         self._cli_manager = cli_managed.ManagedClaudeSessionManager(
             workspace_path=workspace,
-            api_url=f"http://{settings.host}:{settings.port}/v1",
+            proxy_root_url=local_proxy_root_url(settings),
             allowed_dirs=allowed_dirs,
-            plans_directory=os.path.relpath(plans_dir_abs, workspace),
             auth_token=settings.anthropic_auth_token,
             log_raw_cli_diagnostics=settings.log_raw_cli_diagnostics,
             log_messaging_error_details=settings.log_messaging_error_details,
