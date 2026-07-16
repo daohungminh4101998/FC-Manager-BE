@@ -31,11 +31,18 @@ from .request_ids import (
 )
 from .routes import router
 from .validation_log import summarize_request_validation_body
-
+from fastapi.middleware.cors import CORSMiddleware
 
 def create_app(services: ApiServices) -> FastAPI:
     """Create the HTTP adapter around explicitly supplied runtime services."""
     app = FastAPI(title="Claude Code Proxy", version=package_version())
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],      # Chỉ để test
+        allow_credentials=False,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
     app.state.services = services
     app.add_middleware(RequestCorrelationMiddleware)
 

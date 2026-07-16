@@ -48,6 +48,9 @@ def require_proxy_auth(
     request: Request,
     settings: Settings = Depends(get_settings),
 ) -> None:
+    print(">>> require_proxy_auth", request.method, request.url.path)
+    if request.method == "OPTIONS":
+        return
     """Require the configured proxy token as HTTP bearer authorization."""
     anthropic_auth_token = settings.anthropic_auth_token.strip()
     if not anthropic_auth_token:

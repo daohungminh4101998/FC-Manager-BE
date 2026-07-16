@@ -118,7 +118,7 @@ async def create_message(
 
 
 @router.api_route("/v1/messages", methods=["HEAD", "OPTIONS"])
-async def probe_messages(_auth=Depends(require_proxy_auth)):
+async def probe_messages():
     return _probe_response("POST, HEAD, OPTIONS")
 
 
@@ -136,26 +136,12 @@ async def create_response(
         request_id=get_request_id(request),
     )
 
-
 @router.api_route("/v1/responses", methods=["HEAD", "OPTIONS"])
-async def probe_responses(_auth=Depends(require_proxy_auth)):
+async def probe_responses():
     return _probe_response("POST, HEAD, OPTIONS")
 
-
-@router.post("/v1/messages/count_tokens")
-async def count_tokens(
-    request: Request,
-    request_data: TokenCountRequest,
-    settings: Settings = Depends(get_settings),
-    _auth=Depends(require_proxy_auth),
-):
-    """Count tokens for a request."""
-    handler = TokenCountHandler(settings, token_counter=get_token_count)
-    return handler.count(request_data, request_id=get_request_id(request))
-
-
 @router.api_route("/v1/messages/count_tokens", methods=["HEAD", "OPTIONS"])
-async def probe_count_tokens(_auth=Depends(require_proxy_auth)):
+async def probe_count_tokens():
     return _probe_response("POST, HEAD, OPTIONS")
 
 
@@ -169,8 +155,6 @@ async def root(
         "provider": parse_provider_type(settings.model),
         "model": settings.model,
     }
-
-
 @router.api_route("/", methods=["HEAD", "OPTIONS"])
 async def probe_root():
     return _probe_response("GET, HEAD, OPTIONS")
